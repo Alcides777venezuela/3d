@@ -1,0 +1,6 @@
+{
+  "name": "Iris — Smart AI Assistant",
+  "description": "Dark-mode hero section for Iris, an AI assistant featuring an interactive 3D robot mascot rendered in Three.js.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
