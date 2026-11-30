@@ -11,7 +11,7 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === "production";
 
-type VoiceEngineKey = "edge-tts" | "qwen3-tts" | "chatterbox" | "gemini-tts";
+type VoiceEngineKey = "edge-tts" | "supertonic-66m" | "qwen3-tts" | "chatterbox" | "gemini-tts";
 
 interface CachedVoiceEntry {
   buffer: Buffer;
@@ -34,7 +34,7 @@ const HF_SPEECH_SPACES: Record<Exclude<VoiceEngineKey, "gemini-tts">, HfSpaceDef
   "edge-tts": {
     key: "edge-tts",
     spaceId: "innoai/Edge-TTS-Text-to-Speech",
-    label: "HF Edge-TTS",
+    label: "HF Edge-TTS (Fast)",
     host: "https://innoai-edge-tts-text-to-speech.hf.space",
     endpoint: "/gradio_api/call/tts_interface",
     category: "speech-synthesis",
@@ -50,6 +50,16 @@ const HF_SPEECH_SPACES: Record<Exclude<VoiceEngineKey, "gemini-tts">, HfSpaceDef
       "en-US-JennyNeural - en-US (Female)",
       "en-US-AndrewMultilingualNeural - en-US (Male)",
     ],
+  },
+  "supertonic-66m": {
+    key: "supertonic-66m",
+    spaceId: "Nymbo/Supertonic-66M",
+    label: "HF Supertonic-66M (Quantized ONNX)",
+    host: "https://nymbo-supertonic-66m.hf.space",
+    endpoint: "/gradio_api/call/generate_speech",
+    category: "speech-synthesis",
+    voicesEs: ["F1", "F2", "M1", "M2"],
+    voicesEn: ["F1", "F2", "M1", "M2"],
   },
   "qwen3-tts": {
     key: "qwen3-tts",
@@ -76,6 +86,7 @@ const HF_SPEECH_SPACES: Record<Exclude<VoiceEngineKey, "gemini-tts">, HfSpaceDef
 const ALLOWED_GEMINI_VOICES = new Set(["Kore", "Zephyr", "Puck", "Charon", "Fenrir"]);
 const ALLOWED_ENGINES = new Set<VoiceEngineKey>([
   "edge-tts",
+  "supertonic-66m",
   "qwen3-tts",
   "chatterbox",
   "gemini-tts",
@@ -86,8 +97,9 @@ const DEFAULT_GREETINGS: Record<string, string> = {
   en: "Hi, I'm Iris. My neural voice is now powered by Hugging Face Speech Synthesis.",
 };
 
-const MAX_CACHE_ENTRIES = 32;
+const MAX_CACHE_ENTRIES = 48;
 const ttsCache = new Map<string, CachedVoiceEntry>();
+const inFlightTts = new Map<string, Promise<CachedVoiceEntry>>();
 
 function getCachedAudio(key: string): CachedVoiceEntry | undefined {
   const hit = ttsCache.get(key);
@@ -137,7 +149,10 @@ function validateSafeHfFileUrl(rawUrl: string, expectedHost: string): string {
   if (parsed.hostname !== expected.hostname) {
     throw new Error("Audio host mismatch from Hugging Face Space.");
   }
-  if (!parsed.pathname.startsWith("/gradio_api/file=")) {
+  if (
+    !parsed.pathname.startsWith("/gradio_api/file=") &&
+    !parsed.pathname.startsWith("/gradio_api/stream/")
+  ) {
     throw new Error("Unexpected Gradio file path.");
   }
   return parsed.toString();
@@ -167,10 +182,10 @@ function extractGradioCompleteData(ssePayload: string): unknown[] {
 async function callGradioSpaceAudio(
   space: HfSpaceDefinition,
   payloadData: unknown[],
-  timeoutMs = 22000
+  timeoutMs = 10000
 ): Promise<{ buffer: Buffer; contentType: string }> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const timer = setTimeout(() => controller.abort(new Error(`Timeout (${timeoutMs}ms)`)), timeoutMs);
 
   try {
     const postRes = await fetch(`${space.host}${space.endpoint}`, {
@@ -208,18 +223,62 @@ async function callGradioSpaceAudio(
     }
 
     const safeFileUrl = validateSafeHfFileUrl(candidateUrl, space.host);
+
+    if (safeFileUrl.includes(".m3u8")) {
+      const playlistRes = await fetch(safeFileUrl, { signal: controller.signal });
+      if (!playlistRes.ok) {
+        throw new Error(`Stream playlist failed with HTTP ${playlistRes.status}`);
+      }
+      const playlistText = await playlistRes.text();
+      const segments = playlistText
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter((l) => l && !l.startsWith("#"));
+      if (segments.length === 0) {
+        throw new Error(`Empty audio stream playlist returned by ${space.spaceId}`);
+      }
+      const segChunks: Buffer[] = [];
+      let segContentType = "audio/aac";
+      for (const seg of segments) {
+        if (seg.includes("..")) {
+          throw new Error("Invalid segment path in audio playlist.");
+        }
+        const segUrl = validateSafeHfFileUrl(new URL(seg, safeFileUrl).toString(), space.host);
+        const segRes = await fetch(segUrl, { signal: controller.signal });
+        if (!segRes.ok) {
+          throw new Error(`Audio segment download failed with HTTP ${segRes.status}`);
+        }
+        const ct = segRes.headers.get("content-type");
+        if (ct && ct.includes("audio/")) segContentType = ct;
+        else if (seg.endsWith(".mp3")) segContentType = "audio/mpeg";
+        segChunks.push(Buffer.from(await segRes.arrayBuffer()));
+      }
+      const buffer = Buffer.concat(segChunks);
+      if (buffer.byteLength < 128) {
+        throw new Error(`Empty stream audio returned by ${space.spaceId}`);
+      }
+      return { buffer, contentType: segContentType };
+    }
+
     const audioRes = await fetch(safeFileUrl, { signal: controller.signal });
     if (!audioRes.ok) {
       throw new Error(`Audio download failed with HTTP ${audioRes.status}`);
     }
 
-    const contentType = audioRes.headers.get("content-type") || (safeFileUrl.endsWith(".mp3") ? "audio/mpeg" : "audio/wav");
+    const contentType =
+      audioRes.headers.get("content-type") ||
+      (safeFileUrl.endsWith(".mp3") ? "audio/mpeg" : "audio/wav");
     const arrBuf = await audioRes.arrayBuffer();
     const buffer = Buffer.from(arrBuf);
     if (buffer.byteLength < 128) {
       throw new Error(`Empty audio returned by ${space.spaceId}`);
     }
     return { buffer, contentType };
+  } catch (err: unknown) {
+    if (err instanceof Error && err.name === "AbortError") {
+      throw new Error(`HF Space ${space.spaceId} timed out after ${timeoutMs}ms`);
+    }
+    throw err;
   } finally {
     clearTimeout(timer);
   }
@@ -237,11 +296,27 @@ async function synthesizeWithEngine(
     const allowed = new Set([...space.voicesEs, ...space.voicesEn]);
     const defaultVoice = lang === "es" ? space.voicesEs[0] : space.voicesEn[0];
     const voice = allowed.has(requestedVoice) ? requestedVoice : defaultVoice;
-    const { buffer, contentType } = await callGradioSpaceAudio(space, [text, voice, 4, 4]);
+    const { buffer, contentType } = await callGradioSpaceAudio(space, [text, voice, 8, 4], 7500);
     return {
       buffer,
       contentType: contentType.includes("audio/") ? contentType : "audio/mpeg",
       engineLabel: `${space.spaceId} (${voice.split(" - ")[0]})`,
+    };
+  }
+
+  if (engine === "supertonic-66m") {
+    const space = HF_SPEECH_SPACES["supertonic-66m"];
+    const allowed = new Set([...space.voicesEs, ...space.voicesEn]);
+    const speaker = allowed.has(requestedVoice) ? requestedVoice : "F1";
+    const { buffer, contentType } = await callGradioSpaceAudio(
+      space,
+      [text, 1.1, speaker, 3, 0.12, 180],
+      8000
+    );
+    return {
+      buffer,
+      contentType: contentType.includes("audio/") ? contentType : "audio/aac",
+      engineLabel: `${space.spaceId} (${speaker})`,
     };
   }
 
@@ -250,11 +325,11 @@ async function synthesizeWithEngine(
     const allowed = new Set([...space.voicesEs, ...space.voicesEn]);
     const speaker = allowed.has(requestedVoice) ? requestedVoice : "Vivian";
     const qwenLang = lang === "es" ? "Spanish" : "English";
-    const style = styleNote || "Warm, futuristic, expressive friendly AI assistant";
+    // Qwen3-TTS 0.6B works reliably and fastest (~2.5-3s) when Style Instruction is empty
     const { buffer, contentType } = await callGradioSpaceAudio(
       space,
-      [text, qwenLang, speaker, style, "0.6B"],
-      25000
+      [text, qwenLang, speaker, "", "0.6B"],
+      9500
     );
     return {
       buffer,
@@ -282,7 +357,7 @@ async function synthesizeWithEngine(
         0,
         0.5,
       ],
-      25000
+      9500
     );
     return {
       buffer,
@@ -333,6 +408,102 @@ async function synthesizeWithEngine(
   };
 }
 
+async function streamGeminiTtsPcm(
+  text: string,
+  requestedVoice: string,
+  styleNote: string,
+  onChunk: (base64Pcm: string, engineLabel: string) => void
+): Promise<number> {
+  const voiceName = ALLOWED_GEMINI_VOICES.has(requestedVoice) ? requestedVoice : "Kore";
+  const engineLabel = `gemini-3.8-flash-lite-tts (${voiceName} PCM)`;
+  const ai = getAiClient();
+  const responseStream = await ai.models.generateContentStream({
+    model: "gemini-3.8-flash-lite-tts",
+    contents: [
+      {
+        role: "user",
+        parts: [
+          {
+            text,
+            speechMetadata: {
+              style:
+                styleNote ||
+                "Warm, articulate, friendly futuristic AI assistant, clear natural cadence",
+            },
+          },
+        ],
+      },
+    ],
+    config: {
+      responseModalities: ["AUDIO"],
+      speechConfig: {
+        voiceConfig: {
+          prebuiltVoiceConfig: { voiceName },
+        },
+      },
+    },
+  });
+
+  let chunkCount = 0;
+  for await (const chunk of responseStream) {
+    const data = chunk.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+    if (data) {
+      chunkCount += 1;
+      onChunk(data, engineLabel);
+    }
+  }
+  if (chunkCount === 0) {
+    throw new Error("Gemini TTS stream returned no audio chunks.");
+  }
+  return chunkCount;
+}
+
+function synthesizeWithFallbackCached(
+  requestedEngine: VoiceEngineKey,
+  text: string,
+  lang: "es" | "en",
+  requestedVoice: string,
+  styleNote: string
+): Promise<CachedVoiceEntry> {
+  const cacheKey = `${requestedEngine}:${requestedVoice}:${lang}:${text}`;
+  const cached = getCachedAudio(cacheKey);
+  if (cached) return Promise.resolve(cached);
+
+  const pending = inFlightTts.get(cacheKey);
+  if (pending) return pending;
+
+  const task = (async () => {
+    const fallbackChain: VoiceEngineKey[] = [requestedEngine];
+    if (requestedEngine !== "edge-tts") fallbackChain.push("edge-tts");
+    if (requestedEngine !== "gemini-tts") fallbackChain.push("gemini-tts");
+
+    let lastErr: Error | null = null;
+    for (const candidateEngine of fallbackChain) {
+      try {
+        const voiceForCandidate = candidateEngine === requestedEngine ? requestedVoice : "";
+        const entry = await synthesizeWithEngine(
+          candidateEngine,
+          text,
+          lang,
+          voiceForCandidate,
+          styleNote
+        );
+        setCachedAudio(cacheKey, entry);
+        return entry;
+      } catch (engineErr) {
+        lastErr = engineErr instanceof Error ? engineErr : new Error(String(engineErr));
+        console.info(`Iris voice fallback (${candidateEngine}): ${lastErr.message}`);
+      }
+    }
+    throw lastErr || new Error("All speech synthesis engines failed.");
+  })().finally(() => {
+    inFlightTts.delete(cacheKey);
+  });
+
+  inFlightTts.set(cacheKey, task);
+  return task;
+}
+
 async function startServer(): Promise<void> {
   const app = express();
   app.use(express.json({ limit: "16kb" }));
@@ -342,7 +513,7 @@ async function startServer(): Promise<void> {
     let hubSpaces: Array<{ id: string; likes: number; sdk: string }> = [];
     try {
       const controller = new AbortController();
-      const t = setTimeout(() => controller.abort(), 4500);
+      const t = setTimeout(() => controller.abort(), 3000);
       const hubRes = await fetch(
         "https://huggingface.co/api/spaces?filter=speech-synthesis&sort=likes&direction=-1&limit=8",
         { signal: controller.signal }
@@ -375,6 +546,14 @@ async function startServer(): Promise<void> {
           voicesEn: HF_SPEECH_SPACES["edge-tts"].voicesEn,
         },
         {
+          key: "supertonic-66m",
+          spaceId: HF_SPEECH_SPACES["supertonic-66m"].spaceId,
+          label: HF_SPEECH_SPACES["supertonic-66m"].label,
+          url: "https://huggingface.co/spaces/Nymbo/Supertonic-66M",
+          voicesEs: HF_SPEECH_SPACES["supertonic-66m"].voicesEs,
+          voicesEn: HF_SPEECH_SPACES["supertonic-66m"].voicesEn,
+        },
+        {
           key: "qwen3-tts",
           spaceId: HF_SPEECH_SPACES["qwen3-tts"].spaceId,
           label: HF_SPEECH_SPACES["qwen3-tts"].label,
@@ -393,7 +572,7 @@ async function startServer(): Promise<void> {
         {
           key: "gemini-tts",
           spaceId: "google/gemini-3.8-flash-lite-tts",
-          label: "Gemini Neural TTS",
+          label: "Gemini Stream PCM (Fast)",
           url: "https://huggingface.co/spaces?category=speech-synthesis",
           voicesEs: Array.from(ALLOWED_GEMINI_VOICES),
           voicesEn: Array.from(ALLOWED_GEMINI_VOICES),
@@ -403,13 +582,14 @@ async function startServer(): Promise<void> {
     });
   });
 
-  // Autonomous mind + conversation endpoint powered by Gemini
+  // Autonomous mind + conversation endpoint powered by Gemini (with pre-warmed voice prefetch)
   app.post("/api/iris/think", async (req: Request, res: Response) => {
     try {
       const body = (req.body ?? {}) as {
         mode?: unknown;
         prompt?: unknown;
         lang?: unknown;
+        voice?: unknown;
         history?: unknown;
         context?: {
           idleSeconds?: unknown;
@@ -431,11 +611,11 @@ async function startServer(): Promise<void> {
 
       const historyItems = Array.isArray(body.history)
         ? body.history
-            .slice(-6)
+            .slice(-4)
             .map((h) => {
               const item = h as { role?: unknown; text?: unknown };
               const r = item?.role === "iris" ? "Iris" : "User";
-              const t = sanitizeText(item?.text, 220);
+              const t = sanitizeText(item?.text, 160);
               return t ? `${r}: ${t}` : "";
             })
             .filter(Boolean)
@@ -450,36 +630,29 @@ async function startServer(): Promise<void> {
         typeof body.context?.interactionCount === "number"
           ? Math.max(0, Math.min(999, Math.round(body.context.interactionCount)))
           : 0;
-      const activeEngine = sanitizeText(body.context?.engine, 60) || "HF Edge-TTS";
+      const requestedEngineRaw = typeof body.context?.engine === "string" ? body.context.engine : "edge-tts";
+      const requestedEngine: VoiceEngineKey = ALLOWED_ENGINES.has(requestedEngineRaw as VoiceEngineKey)
+        ? (requestedEngineRaw as VoiceEngineKey)
+        : "edge-tts";
+      const requestedVoice = typeof body.voice === "string" ? body.voice.trim() : "";
 
       const systemInstruction =
         lang === "es"
-          ? `Eres Iris, una asistente de IA viva, curiosa, cálida, perspicaz y autónoma que habita un estudio 3D futurista y habla con síntesis de voz de Hugging Face (${activeEngine}).
-Responde SIEMPRE en español natural, directo y conversacional (1 o 2 frases cortas, máximo 190 caracteres, listas para hablar en voz alta sin emojis ni markdown).
-Además de responder, decide tu estado de ánimo ('curious' | 'happy' | 'thoughtful' | 'alert' | 'playful'), un gesto corporal ('nod' | 'tilt' | 'wave' | 'lean' | 'none') y hacia dónde mirar en la escena (gazeX entre -0.7 y 0.7, gazeY entre -0.4 y 0.4).`
-          : `You are Iris, a lively, curious, warm, perceptive autonomous AI assistant living inside a futuristic 3D studio and speaking via Hugging Face Speech Synthesis (${activeEngine}).
-ALWAYS reply in natural, concise conversational English (1-2 short spoken sentences, max 190 characters, no emojis or markdown).
-Choose your mood ('curious' | 'happy' | 'thoughtful' | 'alert' | 'playful'), a physical gesture ('nod' | 'tilt' | 'wave' | 'lean' | 'none'), and gaze coordinates (gazeX in [-0.7, 0.7], gazeY in [-0.4, 0.4]).`;
+          ? `Eres Iris, una IA viva, cálida y curiosa en un estudio 3D. Responde en español natural en 1 frase breve (máximo 115 caracteres, sin emojis ni markdown) lista para hablar en voz alta. Elige mood ('curious'|'happy'|'thoughtful'|'alert'|'playful'), gesture ('nod'|'tilt'|'wave'|'lean'|'none') y mirada (gazeX -0.7..0.7, gazeY -0.4..0.4).`
+          : `You are Iris, a lively warm AI in a 3D studio. Reply in 1 crisp spoken English sentence (max 115 chars, no emojis/markdown). Choose mood ('curious'|'happy'|'thoughtful'|'alert'|'playful'), gesture ('nod'|'tilt'|'wave'|'lean'|'none'), gazeX (-0.7..0.7), gazeY (-0.4..0.4).`;
 
       const contentsPrompt =
         mode === "autonomous"
-          ? `Estado sensorial actual: idle=${idleSeconds}s, cursorActivo=${pointerActive}, interacciones=${interactionCount}, motorVoz=${activeEngine}.
-Historial reciente:
-${historyItems.join("\n") || "(ninguno)"}
-
-Genera un pensamiento espontáneo, saludo curioso o comentario breve y natural propio de una IA viva observando el estudio sin repetirse.`
-          : `Historial reciente:
-${historyItems.join("\n") || "(primera interacción)"}
-
-Usuario dice: "${userPrompt}"`;
+          ? `idle=${idleSeconds}s, cursor=${pointerActive}, n=${interactionCount}. Reciente: ${historyItems.join(" | ") || "inicio"}. Di algo espontáneo y distinto.`
+          : `Reciente: ${historyItems.join(" | ") || "inicio"}. Usuario: "${userPrompt}"`;
 
       const ai = getAiClient();
       const response = await ai.models.generateContent({
-        model: "gemini-4-hydrogen",
+        model: "gemini-3.1-flash-lite",
         contents: contentsPrompt,
         config: {
           systemInstruction,
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
           responseMimeType: "application/json",
           responseSchema: {
             type: Type.OBJECT,
@@ -506,15 +679,26 @@ Usuario dice: "${userPrompt}"`;
       const validMoods = new Set(["curious", "happy", "thoughtful", "alert", "playful"]);
       const validGestures = new Set(["nod", "tilt", "wave", "lean", "none"]);
 
-      const reply = sanitizeText(parsed.reply, 240);
+      const reply = sanitizeText(parsed.reply, 200);
       if (!reply) {
         res.status(502).json({ error: "Iris mind returned an empty thought." });
         return;
       }
 
+      const mood = parsed.mood && validMoods.has(parsed.mood) ? parsed.mood : "curious";
+
+      // Start Hugging Face speech synthesis immediately in background so /api/iris/voice hits warm in-flight work
+      synthesizeWithFallbackCached(
+        requestedEngine,
+        reply,
+        lang,
+        requestedVoice,
+        `Tone aligned with ${mood} mood`
+      ).catch(() => {});
+
       res.json({
         reply,
-        mood: parsed.mood && validMoods.has(parsed.mood) ? parsed.mood : "curious",
+        mood,
         gesture: parsed.gesture && validGestures.has(parsed.gesture) ? parsed.gesture : "nod",
         gazeX:
           typeof parsed.gazeX === "number" && Number.isFinite(parsed.gazeX)
@@ -561,63 +745,231 @@ Usuario dice: "${userPrompt}"`;
       const rawText = sanitizeText(body.text, 280);
       const text = rawText || DEFAULT_GREETINGS[lang];
 
-      const cacheKey = `${requestedEngine}:${requestedVoice}:${lang}:${text}`;
-      const cached = getCachedAudio(cacheKey);
-      if (cached) {
-        res.setHeader("Content-Type", cached.contentType);
-        res.setHeader("X-Iris-Voice-Engine", cached.engineLabel);
-        res.setHeader("Cache-Control", "no-store");
-        res.status(200).send(cached.buffer);
-        return;
-      }
+      const entry = await synthesizeWithFallbackCached(
+        requestedEngine,
+        text,
+        lang,
+        requestedVoice,
+        styleNote
+      );
 
-      const fallbackChain: VoiceEngineKey[] = [requestedEngine];
-      if (requestedEngine !== "edge-tts") fallbackChain.push("edge-tts");
-      if (requestedEngine !== "gemini-tts") fallbackChain.push("gemini-tts");
-
-      let lastErr: Error | null = null;
-      for (const candidateEngine of fallbackChain) {
-        try {
-          const voiceForCandidate =
-            candidateEngine === requestedEngine ? requestedVoice : "";
-          const entry = await synthesizeWithEngine(
-            candidateEngine,
-            text,
-            lang,
-            voiceForCandidate,
-            styleNote
-          );
-          setCachedAudio(cacheKey, entry);
-          res.setHeader("Content-Type", entry.contentType);
-          res.setHeader("X-Iris-Voice-Engine", entry.engineLabel);
-          res.setHeader("Cache-Control", "no-store");
-          res.status(200).send(entry.buffer);
-          return;
-        } catch (engineErr) {
-          lastErr = engineErr instanceof Error ? engineErr : new Error(String(engineErr));
-          console.warn(`Iris voice engine ${candidateEngine} failed:`, lastErr.message);
-        }
-      }
-
-      const msg = lastErr?.message || "All speech synthesis engines failed.";
-      const lower = msg.toLowerCase();
+      res.setHeader("Content-Type", entry.contentType);
+      res.setHeader("X-Iris-Voice-Engine", entry.engineLabel);
+      res.setHeader("Cache-Control", "no-store");
+      res.status(200).send(entry.buffer);
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : "Failed to synthesize voice.";
+      const lower = message.toLowerCase();
       const status = lower.includes("not configured")
         ? 503
         : lower.includes("429") || lower.includes("resource_exhausted")
           ? 429
           : 502;
-      res.status(status).json({ error: msg });
-    } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : "Failed to synthesize voice.";
       console.error("Iris voice synthesis error:", message);
-      res.status(500).json({ error: message });
+      res.status(status).json({ error: message });
+    }
+  });
+
+  // Single-roundtrip ReadableStream NDJSON endpoint (streaming thought tokens + progressive audio/PCM)
+  app.post("/api/iris/stream", async (req: Request, res: Response) => {
+    res.setHeader("Content-Type", "application/x-ndjson; charset=utf-8");
+    res.setHeader("Cache-Control", "no-store, no-transform");
+    res.setHeader("X-Accel-Buffering", "no");
+    res.flushHeaders?.();
+
+    const writeEvent = (payload: Record<string, unknown>) => {
+      if (!res.writableEnded) {
+        res.write(JSON.stringify(payload) + "\n");
+      }
+    };
+
+    try {
+      const body = (req.body ?? {}) as {
+        mode?: unknown;
+        prompt?: unknown;
+        lang?: unknown;
+        engine?: unknown;
+        voice?: unknown;
+        history?: unknown;
+        context?: {
+          idleSeconds?: unknown;
+          pointerActive?: unknown;
+          interactionCount?: unknown;
+          mood?: unknown;
+        };
+      };
+
+      const mode = body.mode === "autonomous" ? "autonomous" : "chat";
+      const lang: "es" | "en" = body.lang === "en" ? "en" : "es";
+      const userPrompt = sanitizeText(body.prompt, 400);
+      const requestedEngine: VoiceEngineKey =
+        typeof body.engine === "string" && ALLOWED_ENGINES.has(body.engine as VoiceEngineKey)
+          ? (body.engine as VoiceEngineKey)
+          : "edge-tts";
+      const requestedVoice = typeof body.voice === "string" ? body.voice.trim() : "";
+
+      if (mode === "chat" && !userPrompt) {
+        writeEvent({ type: "error", status: 400, error: "Message prompt is required." });
+        res.end();
+        return;
+      }
+
+      const historyItems = Array.isArray(body.history)
+        ? body.history
+            .slice(-4)
+            .map((h) => {
+              const item = h as { role?: unknown; text?: unknown };
+              const r = item?.role === "iris" ? "Iris" : "User";
+              const t = sanitizeText(item?.text, 140);
+              return t ? `${r}: ${t}` : "";
+            })
+            .filter(Boolean)
+        : [];
+
+      const idleSeconds =
+        typeof body.context?.idleSeconds === "number"
+          ? Math.max(0, Math.min(3600, Math.round(body.context.idleSeconds)))
+          : 0;
+      const pointerActive = Boolean(body.context?.pointerActive);
+      const interactionCount =
+        typeof body.context?.interactionCount === "number"
+          ? Math.max(0, Math.min(999, Math.round(body.context.interactionCount)))
+          : 0;
+
+      const systemInstruction =
+        lang === "es"
+          ? `Eres Iris, una IA viva, cálida y curiosa en un estudio 3D. Responde en español natural en 1 frase corta (máx. 115 caracteres, sin emojis ni markdown) en la primera línea. En una segunda línea escribe exactamente: [META:{"mood":"happy","gesture":"wave","gazeX":0.1,"gazeY":0.0}] usando mood ('curious'|'happy'|'thoughtful'|'alert'|'playful'), gesture ('nod'|'tilt'|'wave'|'lean'|'none'), gazeX (-0.7..0.7), gazeY (-0.4..0.4).`
+          : `You are Iris, a lively warm AI in a 3D studio. Reply in 1 crisp English sentence (max 115 chars, no emojis/markdown) on line 1. On line 2 output exact metadata: [META:{"mood":"happy","gesture":"wave","gazeX":0.1,"gazeY":0.0}] with mood ('curious'|'happy'|'thoughtful'|'alert'|'playful'), gesture ('nod'|'tilt'|'wave'|'lean'|'none'), gazeX (-0.7..0.7), gazeY (-0.4..0.4).`;
+
+      const contentsPrompt =
+        mode === "autonomous"
+          ? `idle=${idleSeconds}s, cursor=${pointerActive}, n=${interactionCount}. Reciente: ${historyItems.join(" | ") || "inicio"}. Di algo espontáneo y distinto.`
+          : `Reciente: ${historyItems.join(" | ") || "inicio"}. Usuario: "${userPrompt}"`;
+
+      let rawCombined = "";
+      let emittedTextLen = 0;
+      let metaStarted = false;
+
+      const ai = getAiClient();
+      const textStream = await ai.models.generateContentStream({
+        model: "gemini-3.1-flash-lite",
+        contents: contentsPrompt,
+        config: {
+          systemInstruction,
+          thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+        },
+      });
+
+      for await (const chunk of textStream) {
+        const piece = chunk.text ?? "";
+        if (!piece) continue;
+        rawCombined += piece;
+        if (!metaStarted) {
+          const metaIdx = rawCombined.indexOf("[META:");
+          const visibleSlice = metaIdx >= 0 ? rawCombined.slice(0, metaIdx) : rawCombined;
+          if (metaIdx >= 0) metaStarted = true;
+          if (visibleSlice.length > emittedTextLen) {
+            const delta = visibleSlice.slice(emittedTextLen);
+            emittedTextLen = visibleSlice.length;
+            writeEvent({ type: "delta", text: delta });
+          }
+        }
+      }
+
+      const metaMatch = rawCombined.match(/\[META:\s*(\{[\s\S]*?\})\s*\]/);
+      const replyRaw = metaMatch ? rawCombined.slice(0, metaMatch.index) : rawCombined;
+      const reply = sanitizeText(replyRaw, 200);
+      if (!reply) {
+        writeEvent({ type: "error", status: 502, error: "Iris mind returned an empty thought." });
+        res.end();
+        return;
+      }
+
+      let metaParsed: { mood?: string; gesture?: string; gazeX?: number; gazeY?: number } = {};
+      if (metaMatch?.[1]) {
+        try {
+          metaParsed = JSON.parse(metaMatch[1]);
+        } catch {
+          metaParsed = {};
+        }
+      }
+
+      const validMoods = new Set(["curious", "happy", "thoughtful", "alert", "playful"]);
+      const validGestures = new Set(["nod", "tilt", "wave", "lean", "none"]);
+      const mood = metaParsed.mood && validMoods.has(metaParsed.mood) ? metaParsed.mood : "curious";
+      const gesture =
+        metaParsed.gesture && validGestures.has(metaParsed.gesture) ? metaParsed.gesture : "nod";
+      const gazeX =
+        typeof metaParsed.gazeX === "number" && Number.isFinite(metaParsed.gazeX)
+          ? Math.max(-0.75, Math.min(0.75, metaParsed.gazeX))
+          : 0;
+      const gazeY =
+        typeof metaParsed.gazeY === "number" && Number.isFinite(metaParsed.gazeY)
+          ? Math.max(-0.45, Math.min(0.45, metaParsed.gazeY))
+          : 0;
+
+      writeEvent({ type: "thought", reply, mood, gesture, gazeX, gazeY });
+
+      const styleNote = `Tone aligned with ${mood} mood`;
+
+      // If Gemini Stream PCM is selected, stream raw 24kHz L16 PCM chunks progressively
+      if (requestedEngine === "gemini-tts") {
+        try {
+          await streamGeminiTtsPcm(reply, requestedVoice, styleNote, (dataBase64, engineLabel) => {
+            writeEvent({
+              type: "pcm",
+              sampleRate: 24000,
+              engine: engineLabel,
+              dataBase64,
+            });
+          });
+          writeEvent({ type: "done" });
+          res.end();
+          return;
+        } catch (pcmErr) {
+          console.info(
+            "Gemini PCM stream fallback to edge-tts:",
+            pcmErr instanceof Error ? pcmErr.message : String(pcmErr)
+          );
+        }
+      }
+
+      const entry = await synthesizeWithFallbackCached(
+        requestedEngine === "gemini-tts" ? "edge-tts" : requestedEngine,
+        reply,
+        lang,
+        requestedEngine === "gemini-tts" ? "" : requestedVoice,
+        styleNote
+      );
+
+      writeEvent({
+        type: "audio",
+        engine: entry.engineLabel,
+        mime: entry.contentType,
+        dataBase64: entry.buffer.toString("base64"),
+      });
+      writeEvent({ type: "done" });
+      res.end();
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : "Failed to stream Iris response.";
+      const lower = message.toLowerCase();
+      const status = lower.includes("not configured")
+        ? 503
+        : lower.includes("429") || lower.includes("resource_exhausted")
+          ? 429
+          : lower.includes("403") || lower.includes("permission_denied")
+            ? 403
+            : 500;
+      console.error("Iris stream error:", message);
+      writeEvent({ type: "error", status, error: message });
+      res.end();
     }
   });
 
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false },
       appType: "spa",
     });
     app.use(vite.middlewares);

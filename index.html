@@ -1187,10 +1187,11 @@
               aria-label="Hugging Face Speech Synthesis Space"
               title="Hugging Face Speech Synthesis Space"
             >
-              <option value="edge-tts">HF Space · Edge-TTS</option>
-              <option value="qwen3-tts">HF Space · Qwen3-TTS</option>
-              <option value="chatterbox">HF Space · Chatterbox</option>
-              <option value="gemini-tts">Gemini Neural TTS</option>
+              <option value="edge-tts">HF · Edge-TTS (Ultra-Fast)</option>
+              <option value="gemini-tts">Gemini Stream PCM (Fast)</option>
+              <option value="supertonic-66m">HF · Supertonic-66M (Quantized)</option>
+              <option value="qwen3-tts">HF · Qwen3-TTS</option>
+              <option value="chatterbox">HF · Chatterbox</option>
             </select>
             <select
               id="voiceNameSelect"
@@ -2546,7 +2547,7 @@
 
       const DEFAULT_ENGINE_VOICES = {
         "edge-tts": {
-          label: "HF Space · Edge-TTS",
+          label: "HF Edge-TTS (Fast)",
           voicesEs: [
             "es-MX-DaliaNeural - es-MX (Female)",
             "es-ES-XimenaNeural - es-ES (Female)",
@@ -2560,6 +2561,11 @@
             "en-US-AndrewMultilingualNeural - en-US (Male)",
           ],
         },
+        "supertonic-66m": {
+          label: "HF Supertonic-66M (Quantized ONNX)",
+          voicesEs: ["F1", "F2", "M1", "M2"],
+          voicesEn: ["F1", "F2", "M1", "M2"],
+        },
         "qwen3-tts": {
           label: "HF Space · Qwen3-TTS",
           voicesEs: ["Vivian", "Serena", "Ono_anna", "Sohee", "Ryan", "Aiden"],
@@ -2571,7 +2577,7 @@
           voicesEn: ["en", "es", "fr", "pt", "it", "ja"],
         },
         "gemini-tts": {
-          label: "Gemini Neural TTS",
+          label: "Gemini Stream PCM (Fast)",
           voicesEs: ["Kore", "Zephyr", "Puck", "Charon", "Fenrir"],
           voicesEn: ["Kore", "Zephyr", "Puck", "Charon", "Fenrir"],
         },
@@ -2824,10 +2830,23 @@
         return audioCtx.state === "running";
       }
 
-      function stopIrisVoice() {
-        if (activeVoiceController) {
-          activeVoiceController.abort();
-          activeVoiceController = null;
+      const activePcmSources = new Set();
+      let activeStreamReader = null;
+      let pcmNextPlayTime = 0;
+
+      function base64ToUint8Array(b64) {
+        const bin = atob(b64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) {
+          bytes[i] = bin.charCodeAt(i);
+        }
+        return bytes;
+      }
+
+      function stopQueuedAudio() {
+        if (activeStreamReader) {
+          activeStreamReader.cancel().catch(() => {});
+          activeStreamReader = null;
         }
         if (activeVoiceSource) {
           try {
@@ -2837,6 +2856,60 @@
           } catch {}
           activeVoiceSource = null;
         }
+        for (const node of activePcmSources) {
+          try {
+            node.onended = null;
+            node.stop();
+            node.disconnect();
+          } catch {}
+        }
+        activePcmSources.clear();
+        pcmNextPlayTime = 0;
+      }
+
+      function schedulePcmChunk(base64Pcm, sampleRate, onLastEnded) {
+        if (!audioCtx || !voiceGainNode) return;
+        const raw = base64ToUint8Array(base64Pcm);
+        const sampleCount = Math.floor(raw.byteLength / 2);
+        if (sampleCount <= 0) return;
+
+        const view = new DataView(raw.buffer, raw.byteOffset, sampleCount * 2);
+        const floatBuf = new Float32Array(sampleCount);
+        for (let i = 0; i < sampleCount; i++) {
+          floatBuf[i] = view.getInt16(i * 2, true) / 32768;
+        }
+
+        const audioBuffer = audioCtx.createBuffer(1, sampleCount, sampleRate || 24000);
+        audioBuffer.copyToChannel(floatBuf, 0);
+
+        const src = audioCtx.createBufferSource();
+        src.buffer = audioBuffer;
+        src.connect(voiceGainNode);
+
+        const startAt = Math.max(audioCtx.currentTime + 0.02, pcmNextPlayTime || 0);
+        pcmNextPlayTime = startAt + audioBuffer.duration;
+        activePcmSources.add(src);
+        activeVoiceSource = src;
+
+        src.onended = () => {
+          activePcmSources.delete(src);
+          try {
+            src.disconnect();
+          } catch {}
+          if (activePcmSources.size === 0 && activeVoiceSource === src) {
+            activeVoiceSource = null;
+            onLastEnded?.();
+          }
+        };
+        src.start(startAt);
+      }
+
+      function stopIrisVoice() {
+        if (activeVoiceController) {
+          activeVoiceController.abort();
+          activeVoiceController = null;
+        }
+        stopQueuedAudio();
         isVoiceLoading = false;
         isVoiceSpeaking = false;
         syncAmbientGain();
@@ -2851,14 +2924,7 @@
           } catch {}
         }
 
-        if (activeVoiceSource) {
-          try {
-            activeVoiceSource.onended = null;
-            activeVoiceSource.stop();
-            activeVoiceSource.disconnect();
-          } catch {}
-          activeVoiceSource = null;
-        }
+        stopQueuedAudio();
         if (activeVoiceController) {
           activeVoiceController.abort();
         }
@@ -2883,130 +2949,172 @@
             : "en";
 
         try {
-          let spokenText = cleanInput;
-          let mood = currentMood;
-          let gesture = "nod";
+          updateVoiceUI(
+            mode === "autonomous" ? "Iris está pensando..." : "Iris procesando respuesta...",
+            false
+          );
 
-          // Step 1: Consult Iris's autonomous mind for conversational or spontaneous thoughts
-          const useThink = mode === "autonomous" || cleanInput.length > 0;
-          if (useThink) {
-            updateVoiceUI(
-              mode === "autonomous" ? "Iris está pensando..." : "Iris procesando respuesta...",
-              false
-            );
-            const thinkRes = await fetch("/api/iris/think", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                mode: cleanInput ? "chat" : "autonomous",
-                prompt: cleanInput,
-                lang: detectedLang,
-                history: irisHistory.slice(-6),
-                context: {
-                  idleSeconds: Math.round((performance.now() - lastMoveTime) / 1000),
-                  pointerActive: performance.now() - lastMoveTime <= 3500,
-                  interactionCount,
-                  engine: selectedEngine,
-                  mood: currentMood,
-                },
-              }),
-              signal: controller.signal,
-            });
-
-            if (thinkRes.ok) {
-              const thought = await thinkRes.json();
-              if (thought?.reply) {
-                spokenText = thought.reply;
-                mood = thought.mood || "curious";
-                gesture = thought.gesture || "nod";
-                currentMood = mood;
-                if (typeof thought.gazeX === "number" && typeof thought.gazeY === "number") {
-                  setAutonomousGaze(thought.gazeX, thought.gazeY, 3.4);
-                }
-                if (cleanInput) {
-                  irisHistory.push({ role: "user", text: cleanInput });
-                }
-                irisHistory.push({ role: "iris", text: spokenText });
-                if (irisHistory.length > 10) irisHistory.splice(0, irisHistory.length - 10);
-              }
-            } else if (!cleanInput) {
-              if (thinkRes.status === 503 && mode === "autonomous") {
-                nextAutonomyAt = performance.now() + 300000;
-              }
-              let errMsg = `Mind error (${thinkRes.status})`;
-              try {
-                const errJson = await thinkRes.json();
-                if (errJson?.error) errMsg = errJson.error;
-              } catch {}
-              const err = new Error(errMsg);
-              err.status = thinkRes.status;
-              throw err;
-            }
-          }
-
-          interactionCount += 1;
-          nextAutonomyAt = performance.now() + 20000 + Math.random() * 10000;
-          if (controller.signal.aborted) return;
-
-          // Step 2: Synthesize voice via Hugging Face Speech Synthesis Space
-          updateVoiceUI(`Sintetizando voz (${selectedEngine})...`, false);
-          const res = await fetch("/api/iris/voice", {
+          const res = await fetch("/api/iris/stream", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
-              text: spokenText,
+              mode: cleanInput ? "chat" : "autonomous",
+              prompt: cleanInput,
               lang: detectedLang,
               engine: selectedEngine,
               voice: selectedVoice,
-              style: `Tone aligned with ${mood} mood`,
+              history: irisHistory.slice(-4),
+              context: {
+                idleSeconds: Math.round((performance.now() - lastMoveTime) / 1000),
+                pointerActive: performance.now() - lastMoveTime <= 3500,
+                interactionCount,
+                mood: currentMood,
+              },
             }),
             signal: controller.signal,
           });
 
           if (!res.ok) {
-            let errMsg = `Voice error (${res.status})`;
-            try {
-              const errJson = await res.json();
-              if (errJson?.error) errMsg = errJson.error;
-            } catch {}
-            throw new Error(errMsg);
+            throw new Error(`Stream error (${res.status})`);
+          }
+          if (!res.body || typeof res.body.getReader !== "function") {
+            throw new Error("ReadableStream is not supported in this browser.");
           }
 
-          const usedEngine = res.headers.get("X-Iris-Voice-Engine") || selectedEngine;
-          const audioBytes = await res.arrayBuffer();
-          if (controller.signal.aborted) return;
+          const reader = res.body.getReader();
+          activeStreamReader = reader;
+          const decoder = new TextDecoder("utf-8");
+          let lineBuffer = "";
+          let streamedReply = "";
+          let finalReply = cleanInput;
+          let mood = currentMood;
+          let streamEnded = false;
+          let audioScheduled = false;
 
-          if (!audioCtx || !voiceGainNode) {
-            throw new Error("Audio playback is unavailable in this browser.");
-          }
-
-          const audioBuffer = await audioCtx.decodeAudioData(audioBytes.slice(0));
-          if (controller.signal.aborted) return;
-
-          const source = audioCtx.createBufferSource();
-          source.buffer = audioBuffer;
-          source.connect(voiceGainNode);
-          activeVoiceSource = source;
-          isVoiceLoading = false;
-          isVoiceSpeaking = true;
-          syncAmbientGain();
-          triggerIrisGesture(gesture);
-          showIrisBubble(spokenText, `${usedEngine} · ${mood}`);
-          updateVoiceUI("Iris está hablando...", false);
-
-          source.onended = () => {
-            if (activeVoiceSource === source) {
-              activeVoiceSource = null;
-              isVoiceSpeaking = false;
-              syncAmbientGain();
-              updateVoiceUI("", false);
-              nextAutonomyAt = performance.now() + 18000 + Math.random() * 11000;
-            }
-            try {
-              source.disconnect();
-            } catch {}
+          const finishPlayback = () => {
+            if (!streamEnded || activePcmSources.size > 0 || activeVoiceSource) return;
+            isVoiceLoading = false;
+            isVoiceSpeaking = false;
+            syncAmbientGain();
+            updateVoiceUI("", false);
+            nextAutonomyAt = performance.now() + 18000 + Math.random() * 11000;
           };
-          source.start(0);
+
+          const handleStreamEvent = async (evt) => {
+            if (!evt || controller.signal.aborted) return;
+
+            if (evt.type === "delta" && evt.text) {
+              streamedReply += evt.text;
+              showIrisBubble(streamedReply.trimStart(), `${selectedEngine} · streaming`);
+              return;
+            }
+
+            if (evt.type === "thought") {
+              finalReply = evt.reply || streamedReply.trim();
+              mood = evt.mood || "curious";
+              currentMood = mood;
+              if (typeof evt.gazeX === "number" && typeof evt.gazeY === "number") {
+                setAutonomousGaze(evt.gazeX, evt.gazeY, 3.4);
+              }
+              triggerIrisGesture(evt.gesture || "nod");
+              showIrisBubble(finalReply, `${selectedEngine} · ${mood}`);
+              if (cleanInput) {
+                irisHistory.push({ role: "user", text: cleanInput });
+              }
+              if (finalReply) {
+                irisHistory.push({ role: "iris", text: finalReply });
+              }
+              if (irisHistory.length > 8) irisHistory.splice(0, irisHistory.length - 8);
+              interactionCount += 1;
+              nextAutonomyAt = performance.now() + 20000 + Math.random() * 10000;
+              updateVoiceUI(`Sintetizando voz (${selectedEngine})...`, false);
+              return;
+            }
+
+            if (evt.type === "pcm" && evt.dataBase64) {
+              audioScheduled = true;
+              if (!isVoiceSpeaking) {
+                isVoiceLoading = false;
+                isVoiceSpeaking = true;
+                syncAmbientGain();
+                showIrisBubble(finalReply, `${evt.engine || selectedEngine} · ${mood}`);
+                updateVoiceUI("Iris está hablando...", false);
+              }
+              schedulePcmChunk(evt.dataBase64, evt.sampleRate || 24000, finishPlayback);
+              return;
+            }
+
+            if (evt.type === "audio" && evt.dataBase64) {
+              if (!audioCtx || !voiceGainNode) {
+                throw new Error("Audio playback is unavailable in this browser.");
+              }
+              const bytes = base64ToUint8Array(evt.dataBase64);
+              const audioBuffer = await audioCtx.decodeAudioData(bytes.buffer.slice(0));
+              if (controller.signal.aborted) return;
+
+              audioScheduled = true;
+              const source = audioCtx.createBufferSource();
+              source.buffer = audioBuffer;
+              source.connect(voiceGainNode);
+              activeVoiceSource = source;
+              isVoiceLoading = false;
+              isVoiceSpeaking = true;
+              syncAmbientGain();
+              showIrisBubble(finalReply, `${evt.engine || selectedEngine} · ${mood}`);
+              updateVoiceUI("Iris está hablando...", false);
+
+              source.onended = () => {
+                if (activeVoiceSource === source) {
+                  activeVoiceSource = null;
+                  finishPlayback();
+                }
+                try {
+                  source.disconnect();
+                } catch {}
+              };
+              source.start(0);
+              return;
+            }
+
+            if (evt.type === "error") {
+              if (evt.status === 503 && mode === "autonomous") {
+                nextAutonomyAt = performance.now() + 300000;
+              }
+              const err = new Error(evt.error || "Stream error");
+              err.status = evt.status || 500;
+              throw err;
+            }
+          };
+
+          while (true) {
+            const { value, done } = await reader.read();
+            if (controller.signal.aborted) break;
+            if (value) {
+              lineBuffer += decoder.decode(value, { stream: true });
+              let nlIdx = lineBuffer.indexOf("\n");
+              while (nlIdx >= 0) {
+                const line = lineBuffer.slice(0, nlIdx).trim();
+                lineBuffer = lineBuffer.slice(nlIdx + 1);
+                if (line) {
+                  await handleStreamEvent(JSON.parse(line));
+                }
+                nlIdx = lineBuffer.indexOf("\n");
+              }
+            }
+            if (done) {
+              const tail = (lineBuffer + decoder.decode()).trim();
+              if (tail) {
+                await handleStreamEvent(JSON.parse(tail));
+              }
+              break;
+            }
+          }
+
+          if (activeStreamReader === reader) activeStreamReader = null;
+          streamEnded = true;
+          if (!audioScheduled || (activePcmSources.size === 0 && !activeVoiceSource)) {
+            finishPlayback();
+          }
         } catch (err) {
           if (err && err.name === "AbortError") return;
           isVoiceLoading = false;
