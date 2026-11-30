@@ -11,6 +11,7 @@ import { ProjectsSection } from './components/ProjectsSection';
 import { TrustedSection } from './components/TrustedSection';
 import { BestSellersSection } from './components/BestSellersSection';
 import { CoreFeaturesSection } from './components/CoreFeaturesSection';
+import { BloomSection } from './components/BloomSection';
 
 const FEATURES = [
   {
@@ -65,6 +66,7 @@ export default function App() {
       <TrustedSection />
       <BestSellersSection />
       <CoreFeaturesSection />
+      <BloomSection />
     </>
   );
 }

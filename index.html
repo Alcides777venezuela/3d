@@ -14,6 +14,7 @@
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;500;600;700;800&family=Inter:wght@300..700&display=swap" rel="stylesheet" />
     <link href="https://fonts.googleapis.com/css2?family=Kanit:wght@300;400;500;600;700;800;900&display=swap" rel="stylesheet" />
+    <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital,wght@0,400;1,400&family=Manrope:wght@400;500;600;700&family=Space+Grotesk:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
     <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200" rel="stylesheet" />
     <link href="https://fonts.googleapis.com/icon?family=Material+Icons" rel="stylesheet" />
     <script type="importmap">
@@ -2992,8 +2993,25 @@
       let timerId = 0;
       let prevTime = performance.now();
       let startTime = prevTime;
-      let nextBlink = 2.5 + Math.random() * 3.5;
+      function computeNextBlinkDelay(justDoubleBlinked) {
+        const roll = Math.random();
+        if (!justDoubleBlinked && roll < 0.22) {
+          // Occasional quick secondary double-blink pause
+          return 0.16 + Math.random() * 0.2;
+        }
+        if (roll > 0.84) {
+          // Longer attentive gaze before blinking
+          return 5.2 + Math.random() * 2.8;
+        }
+        // Skewed natural resting interval
+        return 1.7 + Math.pow(Math.random(), 1.35) * 3.6;
+      }
+
+      let nextBlink = 1.8 + Math.random() * 3.2;
       let blinkStart = -1;
+      let blinkDuration = 0.28;
+      let blinkDepth = 0.92;
+      let isDoubleBlink = false;
 
       // Subtle randomized server-room power-bus flicker state
       let envFlickerFactor = 1.0;
@@ -3002,6 +3020,14 @@
       let flickerDuration = 0.16;
       let flickerDepth = 0.18;
       let flickerDouble = false;
+
+      // Periodic idle fidget state (curious head tilts, shoulder shifts, subtle nods)
+      let idleBlend = 0;
+      let nextFidgetTime = 4.2 + Math.random() * 2.8;
+      let fidgetStart = -1;
+      let fidgetDuration = 1.8;
+      let fidgetKind = 0;
+      let fidgetDir = 1;
 
       function afterDraw(cb) {
         const gl = renderer.getContext();
@@ -3063,25 +3089,82 @@
         }
 
         const m = reducedMotion ? 0.25 : 1;
+        const isIdleNow = now - lastMoveTime > 3500;
+        idleBlend = THREE.MathUtils.damp(
+          idleBlend,
+          isIdleNow && !isVoiceSpeaking && !reducedMotion ? 1 : 0,
+          3.2,
+          dt
+        );
+
+        if (modelsReady && !reducedMotion && idleBlend > 0.25 && fidgetStart < 0 && t >= nextFidgetTime) {
+          fidgetStart = t;
+          fidgetDuration = 1.35 + Math.random() * 0.9;
+          fidgetKind = Math.floor(Math.random() * 4);
+          fidgetDir = Math.random() < 0.5 ? -1 : 1;
+          nextFidgetTime = t + fidgetDuration + 2.8 + Math.random() * 4.2;
+        }
+
+        let fidgetEnv = 0;
+        let fidgetNod = 0;
+        if (fidgetStart >= 0) {
+          const u = (t - fidgetStart) / fidgetDuration;
+          if (u >= 1) {
+            fidgetStart = -1;
+          } else {
+            fidgetEnv = Math.pow(Math.sin(u * Math.PI), 1.5) * idleBlend * m;
+            fidgetNod = Math.sin(u * Math.PI * 2) * Math.sin(u * Math.PI) * idleBlend * m;
+          }
+        }
+
+        const fHeadTiltZ = fidgetKind === 0 ? fidgetDir * 0.14 * fidgetEnv : fidgetKind === 3 ? -fidgetDir * 0.06 * fidgetEnv : 0;
+        const fHeadTiltX = fidgetKind === 0 ? -0.065 * fidgetEnv : fidgetKind === 2 ? 0.085 * fidgetNod : 0;
+        const fHeadYaw = fidgetKind === 0 ? fidgetDir * 0.09 * fidgetEnv : fidgetKind === 3 ? fidgetDir * 0.11 * fidgetEnv : 0;
+        const fBodyZ = fidgetKind === 0 ? -fidgetDir * 0.032 * fidgetEnv : fidgetKind === 1 ? fidgetDir * 0.042 * fidgetEnv : 0;
+        const fBodyX = fidgetKind === 2 ? 0.03 * fidgetNod : fidgetKind === 1 ? -0.025 * fidgetEnv : 0;
+        const fBodyY = fidgetKind === 3 ? fidgetDir * 0.055 * fidgetEnv : 0;
+
         const breathPhase = t * 1.6;
         const breathSine = Math.sin(breathPhase);
         const breathNorm = 0.5 + 0.5 * breathSine;
         const bob = breathSine * 0.09 * m;
         robot.position.y = bob;
 
-        head.rotation.y = look.x * 0.5;
-        head.rotation.x = look.y * 0.42;
-        head.rotation.z = -look.x * 0.06 + Math.sin(t * 1.1) * 0.015 * m;
+        head.rotation.y = look.x * 0.5 + fHeadYaw;
+        head.rotation.x = look.y * 0.42 + fHeadTiltX;
+        head.rotation.z = -look.x * 0.06 + Math.sin(t * 1.1) * 0.015 * m + fHeadTiltZ;
 
-        body.rotation.y = look.x * 0.28;
-        body.rotation.x = look.y * 0.12;
+        body.rotation.y = look.x * 0.28 + fBodyY;
+        body.rotation.x = look.y * 0.12 + fBodyX;
+        body.rotation.z = fBodyZ;
 
         for (const arm of armStates) {
           const w = Math.sin(t * 2.0 + arm.phase);
-          arm.group.position.y = arm.restY + w * 0.13 * m - bob * 0.35;
-          arm.group.position.x = arm.restX + Math.sign(arm.restX) * look.x * -0.04;
-          arm.group.rotation.z = arm.restRz + w * 0.12 * Math.sign(arm.restX) * m;
-          arm.group.rotation.x = Math.sin(t * 1.3 + arm.phase) * 0.08 * m;
+          const sideSign = Math.sign(arm.restX) || 1;
+          const isFavoredSide = sideSign === fidgetDir;
+          const shoulderLift =
+            fidgetKind === 1
+              ? (isFavoredSide ? 0.075 : 0.038) * fidgetEnv
+              : fidgetKind === 3 && isFavoredSide
+                ? 0.045 * fidgetEnv
+                : 0;
+          const shoulderRoll =
+            fidgetKind === 1
+              ? sideSign * 0.095 * fidgetEnv
+              : fidgetKind === 3
+                ? sideSign * (isFavoredSide ? 0.13 : -0.04) * fidgetEnv
+                : 0;
+          const shoulderPitch =
+            fidgetKind === 3 && isFavoredSide
+              ? -0.14 * fidgetEnv
+              : fidgetKind === 2
+                ? 0.05 * fidgetNod
+                : 0;
+
+          arm.group.position.y = arm.restY + w * 0.13 * m - bob * 0.35 + shoulderLift;
+          arm.group.position.x = arm.restX + sideSign * look.x * -0.04 + (fidgetKind === 1 ? sideSign * 0.03 * fidgetEnv : 0);
+          arm.group.rotation.z = arm.restRz + w * 0.12 * sideSign * m + shoulderRoll;
+          arm.group.rotation.x = Math.sin(t * 1.3 + arm.phase) * 0.08 * m + shoulderPitch;
         }
 
         const px = THREE.MathUtils.clamp(look.x * 0.075, -0.07, 0.07);
@@ -3098,20 +3181,29 @@
           triggerEyeMoveSound(eyeDelta, px, py);
         }
 
-        if (t >= nextBlink) {
+        if (t >= nextBlink && blinkStart < 0) {
           blinkStart = t;
-          nextBlink = t + 2.5 + Math.random() * 3.5;
+          blinkDuration = 0.22 + Math.random() * 0.14;
+          blinkDepth = 0.89 + Math.random() * 0.06;
+          const delay = computeNextBlinkDelay(isDoubleBlink);
+          isDoubleBlink = delay < 0.45;
+          nextBlink = t + blinkDuration + delay;
           if (modelsReady) {
             triggerBlinkSound();
           }
         }
         let eyeScaleY = 1;
         if (blinkStart >= 0) {
-          const u = (t - blinkStart) / 0.32;
+          const u = (t - blinkStart) / blinkDuration;
           if (u >= 1) {
             blinkStart = -1;
           } else {
-            eyeScaleY = 1 - 0.92 * Math.sin(u * Math.PI);
+            // Fast natural lid close, smoother organic reopen
+            const shaped =
+              u < 0.34
+                ? Math.sin((u / 0.34) * (Math.PI * 0.5))
+                : Math.cos(((u - 0.34) / 0.66) * (Math.PI * 0.5));
+            eyeScaleY = 1 - blinkDepth * shaped;
           }
         }
         for (const eg of eyeGroups) {
@@ -3222,7 +3314,13 @@
             voiceLevel * 0.45;
         }
 
-        // Subtle randomized server-room flicker on studio environment & lights
+        // Subtle compute-linked "breathing" + randomized flicker on studio environment & lights
+        const isActiveCompute = now - lastMoveTime <= 3500 || isVoiceSpeaking;
+        const computeActivity = THREE.MathUtils.clamp(
+          (isActiveCompute ? 0.55 : 0.2) + voiceLevel * 0.65,
+          0,
+          1.2
+        );
         if (reducedMotion) {
           envFlickerFactor = 1.0;
         } else {
@@ -3233,8 +3331,13 @@
             flickerDouble = Math.random() < 0.42;
             nextFlickerTime = t + 1.8 + Math.random() * 3.6;
           }
+          const envBreath =
+            Math.sin(t * 0.9) * (0.065 + computeActivity * 0.055) +
+            breathSine * (0.035 + voiceLevel * 0.05);
           const busRipple =
             1.0 +
+            envBreath +
+            computeActivity * 0.09 +
             Math.sin(t * 6.7) * 0.018 +
             Math.sin(t * 15.3) * 0.01 +
             (Math.random() - 0.5) * 0.012;
@@ -3250,11 +3353,17 @@
               targetEnv -= flickerDepth * dipWave;
             }
           }
-          envFlickerFactor = THREE.MathUtils.damp(envFlickerFactor, targetEnv, 28, dt);
+          envFlickerFactor = THREE.MathUtils.damp(envFlickerFactor, targetEnv, 18, dt);
         }
         scene.environmentIntensity = envFlickerFactor;
-        hemiLight.intensity = 2.3 * (0.4 + 0.6 * envFlickerFactor);
-        keyLight.intensity = 0.55 * (0.2 + 0.8 * envFlickerFactor);
+        if (scene.environmentRotation) {
+          scene.environmentRotation.y = reducedMotion
+            ? 0
+            : Math.sin(t * 0.45) * 0.06 * envFlickerFactor;
+        }
+        hemiLight.intensity = 2.3 * (0.38 + 0.62 * envFlickerFactor);
+        keyLight.intensity = 0.55 * (0.2 + 0.85 * envFlickerFactor);
+        keyLight.position.x = -3 + Math.sin(t * 0.75) * 0.35 * m * envFlickerFactor;
         hazeMat.opacity = 0.06 * (0.7 + 0.3 * envFlickerFactor);
 
         const dustAttr = dustGeo.attributes.position;
