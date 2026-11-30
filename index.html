@@ -15,6 +15,7 @@
     <link href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;500;600;700;800&family=Inter:wght@300..700&display=swap" rel="stylesheet" />
     <link href="https://fonts.googleapis.com/css2?family=Kanit:wght@300;400;500;600;700;800;900&display=swap" rel="stylesheet" />
     <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital,wght@0,400;1,400&family=Manrope:wght@400;500;600;700&family=Space+Grotesk:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+    <link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700;800;900&display=swap" rel="stylesheet" />
     <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200" rel="stylesheet" />
     <link href="https://fonts.googleapis.com/icon?family=Material+Icons" rel="stylesheet" />
     <script type="importmap">
@@ -583,6 +584,91 @@
         color: #ff9eb5;
       }
 
+      .hf-voice-bar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+        margin-top: 10px;
+        max-width: 480px;
+      }
+
+      .hf-select {
+        height: 32px;
+        padding: 0 11px;
+        border-radius: 999px;
+        border: 1px solid rgba(255, 255, 255, 0.11);
+        background: rgba(18, 19, 26, 0.85);
+        color: #e6e6f2;
+        font-family: inherit;
+        font-size: 12px;
+        font-weight: 500;
+        outline: none;
+        cursor: pointer;
+        max-width: 215px;
+        text-overflow: ellipsis;
+        transition: border-color 0.2s, background 0.2s;
+      }
+
+      .hf-select:hover,
+      .hf-select:focus {
+        border-color: rgba(143, 102, 255, 0.55);
+        background: rgba(24, 26, 36, 0.95);
+      }
+
+      .btn-auto {
+        height: 32px;
+        padding: 0 12px;
+        border-radius: 999px;
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        background: rgba(255, 255, 255, 0.05);
+        color: var(--link);
+        font-family: inherit;
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+        white-space: nowrap;
+        transition: background 0.2s, border-color 0.2s, color 0.2s;
+      }
+
+      .btn-auto[aria-pressed="true"] {
+        background: rgba(124, 77, 255, 0.22);
+        border-color: rgba(143, 102, 255, 0.6);
+        color: #fff;
+      }
+
+      .btn-auto:hover {
+        border-color: rgba(143, 102, 255, 0.55);
+        color: #fff;
+      }
+
+      .iris-speech-bubble {
+        margin-top: 12px;
+        max-width: 480px;
+        padding: 11px 14px;
+        border-radius: 14px;
+        background: rgba(18, 19, 26, 0.78);
+        border: 1px solid rgba(143, 102, 255, 0.24);
+        display: none;
+      }
+
+      .iris-speech-bubble.visible {
+        display: block;
+      }
+
+      .iris-reply-text {
+        font-size: 13.5px;
+        line-height: 1.48;
+        color: #f3f2fa;
+      }
+
+      .iris-meta-text {
+        margin-top: 5px;
+        font-size: 11px;
+        color: var(--muted);
+        letter-spacing: 0.01em;
+      }
+
       .reveal {
         opacity: 0;
         transform: translateY(18px);
@@ -1089,11 +1175,43 @@
               id="voiceInput"
               type="text"
               maxlength="280"
-              placeholder="Escribe algo para que Iris hable..."
-              aria-label="Text for Iris to speak"
+              placeholder="Conversa con Iris..."
+              aria-label="Message for Iris"
             />
-            <button class="voice-send" id="voiceSend" type="submit">Hablar</button>
+            <button class="voice-send" id="voiceSend" type="submit">Enviar</button>
           </form>
+          <div class="hf-voice-bar reveal d3">
+            <select
+              id="voiceEngineSelect"
+              class="hf-select"
+              aria-label="Hugging Face Speech Synthesis Space"
+              title="Hugging Face Speech Synthesis Space"
+            >
+              <option value="edge-tts">HF Space · Edge-TTS</option>
+              <option value="qwen3-tts">HF Space · Qwen3-TTS</option>
+              <option value="chatterbox">HF Space · Chatterbox</option>
+              <option value="gemini-tts">Gemini Neural TTS</option>
+            </select>
+            <select
+              id="voiceNameSelect"
+              class="hf-select"
+              aria-label="Voice persona"
+              title="Voice persona"
+            ></select>
+            <button
+              type="button"
+              id="autoToggle"
+              class="btn-auto"
+              aria-pressed="true"
+              title="Activar o pausar autonomía proactiva de Iris"
+            >
+              Autónomo: On
+            </button>
+          </div>
+          <div class="iris-speech-bubble" id="irisSpeechBubble" aria-live="polite">
+            <div class="iris-reply-text" id="irisReplyText"></div>
+            <div class="iris-meta-text" id="irisMetaText"></div>
+          </div>
           <div class="voice-status reveal d3" id="voiceStatus" role="status" aria-live="polite"></div>
         </div>
       </div>
@@ -1450,6 +1568,9 @@
       const keyLight = new THREE.DirectionalLight(0xffffff, 0.55);
       keyLight.position.set(-3, 4, 5);
       scene.add(keyLight);
+      const computeRimLight = new THREE.DirectionalLight(0x9a78ff, 0.42);
+      computeRimLight.position.set(3.2, 2.4, -3.5);
+      scene.add(computeRimLight);
 
       // Post-processing
       const composer = new EffectComposer(renderer);
@@ -1629,6 +1750,8 @@
 
       const pulseEmissiveMap = createPulseEmissiveMap();
       const bodyPulseMats = [];
+      const metallicSheenMats = [];
+      const rimShellMats = [];
 
       function assignBodyPulseUVs(root) {
         root.updateMatrixWorld(true);
@@ -1676,6 +1799,7 @@
           }
 
           const existingMap = useMap && mesh.material ? mesh.material.map : null;
+          const baseEnvIntensity = glossy ? 0.9 : 0.55;
           const mat = new THREE.MeshPhysicalMaterial({
             color: new THREE.Color(tint),
             map: existingMap || null,
@@ -1688,31 +1812,31 @@
               : {}),
             ...(glossy
               ? {
-                  metalness: 0.1,
-                  roughness: 0.3,
+                  metalness: 0.18,
+                  roughness: 0.26,
                   clearcoat: 1.0,
-                  clearcoatRoughness: 0.16,
-                  envMapIntensity: 0.9,
+                  clearcoatRoughness: 0.14,
+                  envMapIntensity: baseEnvIntensity,
                 }
               : {
-                  metalness: 0,
-                  roughness: 0.48,
+                  metalness: 0.08,
+                  roughness: 0.46,
                   clearcoat: 0.3,
-                  clearcoatRoughness: 0.4,
-                  envMapIntensity: 0.55,
+                  clearcoatRoughness: 0.38,
+                  envMapIntensity: baseEnvIntensity,
                 }),
           });
           mesh.material = mat;
+          metallicSheenMats.push({ mat, baseEnv: baseEnvIntensity, weight: glossy ? 1.0 : 0.45 });
 
           if (pulse) {
             bodyPulseMats.push({ mat, base: pulse.base, amp: pulse.amp });
           }
 
           if (rim) {
-            const shell = new THREE.Mesh(
-              mesh.geometry,
-              rimMaterial(rim.color, rim.power, rim.strength)
-            );
+            const rimMat = rimMaterial(rim.color, rim.power, rim.strength);
+            rimShellMats.push({ mat: rimMat, baseStrength: rim.strength });
+            const shell = new THREE.Mesh(mesh.geometry, rimMat);
             shell.renderOrder = 2;
             mesh.add(shell);
           }
@@ -1857,13 +1981,15 @@
         const bezelGeo = buildVisorLayer(1.86, 1.12, 0.46, -0.07, R * 1.03);
         const bezelMat = new THREE.MeshPhysicalMaterial({
           color: 0x0c0c10,
-          roughness: 0.3,
-          metalness: 0.3,
-          clearcoat: 0.8,
+          roughness: 0.26,
+          metalness: 0.45,
+          clearcoat: 0.85,
+          envMapIntensity: 1.0,
           polygonOffset: true,
           polygonOffsetFactor: -6,
           polygonOffsetUnits: -6,
         });
+        metallicSheenMats.push({ mat: bezelMat, baseEnv: 1.0, weight: 1.15 });
         const bezel = new THREE.Mesh(bezelGeo, bezelMat);
         bezel.renderOrder = 3;
         head.add(bezel);
@@ -1880,6 +2006,7 @@
           polygonOffsetFactor: -8,
           polygonOffsetUnits: -8,
         });
+        metallicSheenMats.push({ mat: glassMat, baseEnv: 0.9, weight: 0.85 });
         const glass = new THREE.Mesh(glassGeo, glassMat);
         glass.renderOrder = 4;
         head.add(glass);
@@ -2201,16 +2328,17 @@
         const group = new THREE.Group();
         const headMat = new THREE.MeshPhysicalMaterial({
           color: 0x2c2c35,
-          roughness: 0.26,
-          metalness: 0.1,
+          roughness: 0.24,
+          metalness: 0.18,
           clearcoat: 1.0,
-          clearcoatRoughness: 0.16,
+          clearcoatRoughness: 0.14,
           envMapIntensity: 0.9,
           emissive: new THREE.Color(0x9a74ff),
           emissiveMap: pulseEmissiveMap,
           emissiveIntensity: 0.22,
         });
         bodyPulseMats.push({ mat: headMat, base: 0.22, amp: 0.72 });
+        metallicSheenMats.push({ mat: headMat, baseEnv: 0.9, weight: 1.0 });
 
         const sphereGeo = new THREE.SphereGeometry(1, 64, 48);
         const sphere = new THREE.Mesh(sphereGeo, headMat);
@@ -2240,7 +2368,9 @@
           if (obj.isMesh) meshes.push(obj);
         });
         for (const m of meshes) {
-          const shell = new THREE.Mesh(m.geometry, rimMaterial(0x8a5cff, 4.5, 0.32));
+          const rMat = rimMaterial(0x8a5cff, 4.5, 0.32);
+          rimShellMats.push({ mat: rMat, baseStrength: 0.32 });
+          const shell = new THREE.Mesh(m.geometry, rMat);
           shell.renderOrder = 2;
           m.add(shell);
         }
@@ -2253,20 +2383,23 @@
         const armGeo = new THREE.CapsuleGeometry(0.22, 0.42, 16, 32);
         const armMat = new THREE.MeshPhysicalMaterial({
           color: 0x1b1b21,
-          metalness: 0,
-          roughness: 0.48,
+          metalness: 0.08,
+          roughness: 0.46,
           clearcoat: 0.3,
-          clearcoatRoughness: 0.4,
+          clearcoatRoughness: 0.38,
           envMapIntensity: 0.55,
           emissive: new THREE.Color(0x9a74ff),
           emissiveMap: pulseEmissiveMap,
           emissiveIntensity: 0.16,
         });
         bodyPulseMats.push({ mat: armMat, base: 0.16, amp: 0.54 });
+        metallicSheenMats.push({ mat: armMat, baseEnv: 0.55, weight: 0.45 });
         const mesh = new THREE.Mesh(armGeo, armMat);
         group.add(mesh);
         assignBodyPulseUVs(group);
-        const shell = new THREE.Mesh(armGeo, rimMaterial(0x8a5cff, 2.6, 1.05));
+        const armRimMat = rimMaterial(0x8a5cff, 2.6, 1.05);
+        rimShellMats.push({ mat: armRimMat, baseStrength: 1.05 });
+        const shell = new THREE.Mesh(armGeo, armRimMat);
         shell.renderOrder = 2;
         mesh.add(shell);
         return group;
@@ -2364,7 +2497,7 @@
         trackerToggle.setAttribute("aria-expanded", collapsed ? "false" : "true");
       });
 
-      // Subtle low-frequency Web Audio synth + real Gemini TTS voice for Iris
+      // Subtle low-frequency Web Audio synth + Hugging Face Spaces voice + Iris autonomous mind
       const navAudioToggle = document.getElementById("navAudioToggle");
       const navAudioLabel = document.getElementById("navAudioLabel");
       const voiceBtn = document.getElementById("voiceBtn");
@@ -2373,6 +2506,12 @@
       const voiceInput = document.getElementById("voiceInput");
       const voiceSend = document.getElementById("voiceSend");
       const voiceStatus = document.getElementById("voiceStatus");
+      const voiceEngineSelect = document.getElementById("voiceEngineSelect");
+      const voiceNameSelect = document.getElementById("voiceNameSelect");
+      const autoToggle = document.getElementById("autoToggle");
+      const irisSpeechBubble = document.getElementById("irisSpeechBubble");
+      const irisReplyText = document.getElementById("irisReplyText");
+      const irisMetaText = document.getElementById("irisMetaText");
 
       let audioCtx = null;
       let audioFilter = null;
@@ -2393,12 +2532,127 @@
       let prevEyeX = 0;
       let prevEyeY = 0;
 
+      // Iris Autonomy, Mood, Gesture & HF Speech Engine State
+      let autonomyEnabled = true;
+      let interactionCount = 0;
+      const irisHistory = [];
+      let currentMood = "curious";
+      let activeGesture = "none";
+      let gestureStartTime = -1;
+      let gestureDuration = 1.6;
+      const autoGaze = { x: 0, y: 0, activeUntil: 0 };
+      let nextAutonomyAt = performance.now() + 16000;
+      let nextCuriosityGlanceAt = 3.5;
+
+      const DEFAULT_ENGINE_VOICES = {
+        "edge-tts": {
+          label: "HF Space · Edge-TTS",
+          voicesEs: [
+            "es-MX-DaliaNeural - es-MX (Female)",
+            "es-ES-XimenaNeural - es-ES (Female)",
+            "es-ES-ElviraNeural - es-ES (Female)",
+            "es-MX-JorgeNeural - es-MX (Male)",
+          ],
+          voicesEn: [
+            "en-US-AvaMultilingualNeural - en-US (Female)",
+            "en-US-AriaNeural - en-US (Female)",
+            "en-US-JennyNeural - en-US (Female)",
+            "en-US-AndrewMultilingualNeural - en-US (Male)",
+          ],
+        },
+        "qwen3-tts": {
+          label: "HF Space · Qwen3-TTS",
+          voicesEs: ["Vivian", "Serena", "Ono_anna", "Sohee", "Ryan", "Aiden"],
+          voicesEn: ["Vivian", "Serena", "Ono_anna", "Sohee", "Ryan", "Aiden"],
+        },
+        chatterbox: {
+          label: "HF Space · Chatterbox",
+          voicesEs: ["es", "en", "fr", "pt", "it", "ja"],
+          voicesEn: ["en", "es", "fr", "pt", "it", "ja"],
+        },
+        "gemini-tts": {
+          label: "Gemini Neural TTS",
+          voicesEs: ["Kore", "Zephyr", "Puck", "Charon", "Fenrir"],
+          voicesEn: ["Kore", "Zephyr", "Puck", "Charon", "Fenrir"],
+        },
+      };
+
+      let spaceRegistry = { ...DEFAULT_ENGINE_VOICES };
+
+      function populateVoiceSelect(engineKey) {
+        const cfg = spaceRegistry[engineKey] || DEFAULT_ENGINE_VOICES["edge-tts"];
+        const isEs = /^es/i.test(navigator.language || "es");
+        const list = isEs ? cfg.voicesEs : cfg.voicesEn;
+        voiceNameSelect.innerHTML = "";
+        for (const v of list) {
+          const opt = document.createElement("option");
+          opt.value = v;
+          opt.textContent = v.replace(/\s-\s[a-z]{2}-[A-Z]{2}\s/, " ");
+          voiceNameSelect.appendChild(opt);
+        }
+      }
+
+      populateVoiceSelect(voiceEngineSelect.value);
+      voiceEngineSelect.addEventListener("change", () => {
+        populateVoiceSelect(voiceEngineSelect.value);
+      });
+
+      fetch("/api/iris/spaces")
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          if (!data?.engines) return;
+          for (const eng of data.engines) {
+            if (!eng?.key) continue;
+            spaceRegistry[eng.key] = {
+              label: eng.label || eng.spaceId,
+              voicesEs: Array.isArray(eng.voicesEs) ? eng.voicesEs : [],
+              voicesEn: Array.isArray(eng.voicesEn) ? eng.voicesEn : [],
+            };
+          }
+          populateVoiceSelect(voiceEngineSelect.value);
+        })
+        .catch(() => {});
+
+      function triggerIrisGesture(kind) {
+        if (!kind || kind === "none") return;
+        activeGesture = kind;
+        gestureStartTime = (performance.now() - startTime) / 1000;
+        gestureDuration = kind === "wave" ? 2.1 : kind === "lean" ? 2.3 : 1.5;
+      }
+
+      function setAutonomousGaze(gx, gy, durationSec = 3.2) {
+        autoGaze.x = THREE.MathUtils.clamp(gx, -0.75, 0.75);
+        autoGaze.y = THREE.MathUtils.clamp(gy, -0.45, 0.45);
+        autoGaze.activeUntil = performance.now() + durationSec * 1000;
+      }
+
+      function showIrisBubble(reply, meta) {
+        if (!reply) return;
+        irisReplyText.textContent = reply;
+        irisMetaText.textContent = meta || "";
+        irisSpeechBubble.classList.add("visible");
+      }
+
+      function updateAutonomyUI() {
+        autoToggle.setAttribute("aria-pressed", autonomyEnabled ? "true" : "false");
+        autoToggle.textContent = autonomyEnabled ? "Autónomo: On" : "Autónomo: Off";
+      }
+
+      autoToggle.addEventListener("click", (e) => {
+        e.stopPropagation();
+        autonomyEnabled = !autonomyEnabled;
+        updateAutonomyUI();
+        if (autonomyEnabled) {
+          nextAutonomyAt = performance.now() + 9000;
+        }
+      });
+
       function updateVoiceUI(statusText = "", isError = false) {
         voiceBtn.disabled = isVoiceLoading;
         voiceSend.disabled = isVoiceLoading;
         voiceBtn.setAttribute("data-speaking", isVoiceSpeaking ? "true" : "false");
         voiceBtnLabel.textContent = isVoiceLoading
-          ? "Loading..."
+          ? "Thinking..."
           : isVoiceSpeaking
             ? "Stop voice"
             : "Hear Iris";
@@ -2589,7 +2843,7 @@
         updateVoiceUI("", false);
       }
 
-      async function speakAsIris(customText = "") {
+      async function speakAsIris(customText = "", mode = "chat") {
         ensureAudioReady(!ambientMuted);
         if (audioCtx && audioCtx.state === "suspended") {
           try {
@@ -2614,22 +2868,98 @@
         isVoiceLoading = true;
         isVoiceSpeaking = false;
         syncAmbientGain();
-        updateVoiceUI("Synthesizing Iris voice...", false);
+
+        const cleanInput = customText.trim();
+        const selectedEngine = voiceEngineSelect.value || "edge-tts";
+        const selectedVoice = voiceNameSelect.value || "";
+        const detectedLang = cleanInput
+          ? /\b(hello|hi|iris|assistant|ready|how|what|why|who|please|thank|your|tell)\b/i.test(
+              cleanInput
+            )
+            ? "en"
+            : "es"
+          : /^es/i.test(navigator.language || "es")
+            ? "es"
+            : "en";
 
         try {
-          const cleanText = customText.trim();
-          const lang = cleanText
-            ? /\b(hello|hi|iris|assistant|ready|how|what|please|thank)\b/i.test(cleanText)
-              ? "en"
-              : "es"
-            : /^es/i.test(navigator.language || "es")
-              ? "es"
-              : "en";
+          let spokenText = cleanInput;
+          let mood = currentMood;
+          let gesture = "nod";
 
+          // Step 1: Consult Iris's autonomous mind for conversational or spontaneous thoughts
+          const useThink = mode === "autonomous" || cleanInput.length > 0;
+          if (useThink) {
+            updateVoiceUI(
+              mode === "autonomous" ? "Iris está pensando..." : "Iris procesando respuesta...",
+              false
+            );
+            const thinkRes = await fetch("/api/iris/think", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                mode: cleanInput ? "chat" : "autonomous",
+                prompt: cleanInput,
+                lang: detectedLang,
+                history: irisHistory.slice(-6),
+                context: {
+                  idleSeconds: Math.round((performance.now() - lastMoveTime) / 1000),
+                  pointerActive: performance.now() - lastMoveTime <= 3500,
+                  interactionCount,
+                  engine: selectedEngine,
+                  mood: currentMood,
+                },
+              }),
+              signal: controller.signal,
+            });
+
+            if (thinkRes.ok) {
+              const thought = await thinkRes.json();
+              if (thought?.reply) {
+                spokenText = thought.reply;
+                mood = thought.mood || "curious";
+                gesture = thought.gesture || "nod";
+                currentMood = mood;
+                if (typeof thought.gazeX === "number" && typeof thought.gazeY === "number") {
+                  setAutonomousGaze(thought.gazeX, thought.gazeY, 3.4);
+                }
+                if (cleanInput) {
+                  irisHistory.push({ role: "user", text: cleanInput });
+                }
+                irisHistory.push({ role: "iris", text: spokenText });
+                if (irisHistory.length > 10) irisHistory.splice(0, irisHistory.length - 10);
+              }
+            } else if (!cleanInput) {
+              if (thinkRes.status === 503 && mode === "autonomous") {
+                nextAutonomyAt = performance.now() + 300000;
+              }
+              let errMsg = `Mind error (${thinkRes.status})`;
+              try {
+                const errJson = await thinkRes.json();
+                if (errJson?.error) errMsg = errJson.error;
+              } catch {}
+              const err = new Error(errMsg);
+              err.status = thinkRes.status;
+              throw err;
+            }
+          }
+
+          interactionCount += 1;
+          nextAutonomyAt = performance.now() + 20000 + Math.random() * 10000;
+          if (controller.signal.aborted) return;
+
+          // Step 2: Synthesize voice via Hugging Face Speech Synthesis Space
+          updateVoiceUI(`Sintetizando voz (${selectedEngine})...`, false);
           const res = await fetch("/api/iris/voice", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ text: cleanText, lang, voice: "Kore" }),
+            body: JSON.stringify({
+              text: spokenText,
+              lang: detectedLang,
+              engine: selectedEngine,
+              voice: selectedVoice,
+              style: `Tone aligned with ${mood} mood`,
+            }),
             signal: controller.signal,
           });
 
@@ -2642,14 +2972,15 @@
             throw new Error(errMsg);
           }
 
-          const wavBytes = await res.arrayBuffer();
+          const usedEngine = res.headers.get("X-Iris-Voice-Engine") || selectedEngine;
+          const audioBytes = await res.arrayBuffer();
           if (controller.signal.aborted) return;
 
           if (!audioCtx || !voiceGainNode) {
             throw new Error("Audio playback is unavailable in this browser.");
           }
 
-          const audioBuffer = await audioCtx.decodeAudioData(wavBytes.slice(0));
+          const audioBuffer = await audioCtx.decodeAudioData(audioBytes.slice(0));
           if (controller.signal.aborted) return;
 
           const source = audioCtx.createBufferSource();
@@ -2659,7 +2990,9 @@
           isVoiceLoading = false;
           isVoiceSpeaking = true;
           syncAmbientGain();
-          updateVoiceUI("Iris is speaking...", false);
+          triggerIrisGesture(gesture);
+          showIrisBubble(spokenText, `${usedEngine} · ${mood}`);
+          updateVoiceUI("Iris está hablando...", false);
 
           source.onended = () => {
             if (activeVoiceSource === source) {
@@ -2667,6 +3000,7 @@
               isVoiceSpeaking = false;
               syncAmbientGain();
               updateVoiceUI("", false);
+              nextAutonomyAt = performance.now() + 18000 + Math.random() * 11000;
             }
             try {
               source.disconnect();
@@ -2679,13 +3013,29 @@
           isVoiceSpeaking = false;
           syncAmbientGain();
           updateVoiceUI(err?.message || "Could not play Iris voice.", true);
+          nextAutonomyAt =
+            err?.status === 503
+              ? performance.now() + 300000
+              : performance.now() + 25000;
         }
       }
+
+      // Autonomous proactive conversation timer
+      window.setInterval(() => {
+        if (!autonomyEnabled || !isHeroVisible || reducedMotion) return;
+        if (isVoiceLoading || isVoiceSpeaking) return;
+        if (document.activeElement === voiceInput) return;
+        if (!audioCtx || audioCtx.state !== "running" || audioMuted) return;
+        const now = performance.now();
+        if (now < nextAutonomyAt) return;
+        if (now - lastMoveTime < 7500) return;
+        speakAsIris("", "autonomous");
+      }, 2500);
 
       function unlockAudioOnGesture(e) {
         if (
           e?.target?.closest &&
-          e.target.closest("#navAudioToggle, #audioToggle, #voiceBtn, #voiceForm")
+          e.target.closest("#navAudioToggle, #audioToggle, #voiceBtn, #voiceForm, .hf-voice-bar")
         ) {
           return;
         }
@@ -2703,17 +3053,23 @@
         if (isVoiceSpeaking || isVoiceLoading) {
           stopIrisVoice();
         } else {
-          speakAsIris(voiceInput.value);
+          const txt = voiceInput.value.trim();
+          speakAsIris(txt, txt ? "chat" : "autonomous");
         }
       });
 
       voiceForm.addEventListener("submit", (e) => {
         e.preventDefault();
         const txt = voiceInput.value.trim();
-        speakAsIris(txt);
+        if (!txt) {
+          speakAsIris("", "autonomous");
+          return;
+        }
+        voiceInput.value = "";
+        speakAsIris(txt, "chat");
       });
 
-      // Clicking directly on the 3D robot triggers Iris's voice greeting
+      // Clicking directly on the 3D robot triggers an autonomous response + gesture
       const clickRaycaster = new THREE.Raycaster();
       const clickPointer = new THREE.Vector2();
       let downPos = null;
@@ -2731,7 +3087,7 @@
         clickRaycaster.setFromCamera(clickPointer, camera);
         if (clickRaycaster.intersectObject(robot, true).length > 0) {
           if (isVoiceSpeaking) stopIrisVoice();
-          else speakAsIris(voiceInput.value);
+          else speakAsIris(voiceInput.value.trim(), voiceInput.value.trim() ? "chat" : "autonomous");
         }
       });
 
@@ -2993,28 +3349,80 @@
       let timerId = 0;
       let prevTime = performance.now();
       let startTime = prevTime;
-      function computeNextBlinkDelay(justDoubleBlinked) {
-        const roll = Math.random();
-        if (!justDoubleBlinked && roll < 0.22) {
-          // Occasional quick secondary double-blink pause
-          return 0.16 + Math.random() * 0.2;
+      function createBlinkController() {
+        function sampleNormal() {
+          const u1 = Math.max(1e-6, Math.random());
+          const u2 = Math.random();
+          return Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
         }
-        if (roll > 0.84) {
-          // Longer attentive gaze before blinking
-          return 5.2 + Math.random() * 2.8;
+
+        function sampleNonLinearDelay(inBurst, isFocused) {
+          // Occasional rapid double-blink cascade with non-linear spread
+          if (!inBurst && Math.random() < (isFocused ? 0.14 : 0.22)) {
+            return 0.14 + Math.pow(Math.random(), 1.8) * 0.22;
+          }
+          // Log-normal inter-blink interval (naturally skewed toward attentive holds)
+          const mu = isFocused ? 1.38 : 1.12;
+          const sigma = 0.48;
+          const raw = Math.exp(mu + sigma * sampleNormal());
+          return THREE.MathUtils.clamp(raw, 0.85, 8.6);
         }
-        // Skewed natural resting interval
-        return 1.7 + Math.pow(Math.random(), 1.35) * 3.6;
+
+        let nextBlinkAt = sampleNonLinearDelay(false, false) * 0.65;
+        let blinkStartAt = -1;
+        let duration = 0.28;
+        let depth = 0.92;
+        let inBurst = false;
+        let stereoLag = 0.008;
+
+        return {
+          update(t, isFocused, onTrigger) {
+            if (t >= nextBlinkAt && blinkStartAt < 0) {
+              blinkStartAt = t;
+              duration = 0.2 + Math.pow(Math.random(), 1.4) * 0.17;
+              depth = 0.88 + Math.random() * 0.08;
+              stereoLag = (Math.random() - 0.5) * 0.014;
+              const nextDelay = sampleNonLinearDelay(inBurst, isFocused);
+              inBurst = nextDelay < 0.45;
+              nextBlinkAt = t + duration + nextDelay;
+              onTrigger?.();
+            }
+
+            if (blinkStartAt < 0) return [1, 1];
+
+            let anyActive = false;
+            const scales = [1, 1];
+            for (let i = 0; i < 2; i++) {
+              const offset = i === 1 ? stereoLag : 0;
+              const u = (t - (blinkStartAt + offset)) / duration;
+              if (u >= 0 && u < 1) {
+                anyActive = true;
+                // Non-linear ballistic lid close followed by decelerating organic reopen
+                const closeFrac = 0.3;
+                const curve =
+                  u < closeFrac
+                    ? Math.pow(Math.sin((u / closeFrac) * (Math.PI * 0.5)), 0.85)
+                    : Math.pow(Math.cos(((u - closeFrac) / (1 - closeFrac)) * (Math.PI * 0.5)), 1.35);
+                scales[i] = 1 - depth * curve;
+              } else if (u < 0) {
+                anyActive = true;
+              }
+            }
+
+            if (!anyActive && t > blinkStartAt + duration + Math.abs(stereoLag)) {
+              blinkStartAt = -1;
+            }
+            return scales;
+          },
+        };
       }
 
-      let nextBlink = 1.8 + Math.random() * 3.2;
-      let blinkStart = -1;
-      let blinkDuration = 0.28;
-      let blinkDepth = 0.92;
-      let isDoubleBlink = false;
+      const blinkController = createBlinkController();
 
-      // Subtle randomized server-room power-bus flicker state
+      // Subtle compute-linked breathing + randomized server-room power-bus flicker state
       let envFlickerFactor = 1.0;
+      let envBreathPhase = 0;
+      let computeActivitySmoothed = 0.2;
       let nextFlickerTime = 1.6 + Math.random() * 2.6;
       let flickerStart = -1;
       let flickerDuration = 0.16;
@@ -3059,6 +3467,15 @@
         }
       }
 
+      const MOOD_COLORS = {
+        curious: new THREE.Color(0x9a78ff),
+        happy: new THREE.Color(0xc280ff),
+        playful: new THREE.Color(0xd178ff),
+        thoughtful: new THREE.Color(0x6e5cff),
+        alert: new THREE.Color(0x66b8ff),
+      };
+      const moodColorSmoothed = new THREE.Color(0x9a78ff);
+
       function tick() {
         if (!isHeroVisible || contextLost) return;
         const now = performance.now();
@@ -3066,7 +3483,25 @@
         prevTime = now;
         const t = (now - startTime) / 1000;
 
-        if (now - lastMoveTime > 3500) {
+        // Autonomous spatial gaze + organic idle curiosity glancing
+        if (autonomyEnabled && !reducedMotion && now - lastMoveTime > 4200 && t >= nextCuriosityGlanceAt) {
+          nextCuriosityGlanceAt = t + 3.2 + Math.random() * 4.5;
+          if (now > autoGaze.activeUntil && !isVoiceSpeaking && !isVoiceLoading) {
+            setAutonomousGaze(
+              (Math.random() - 0.5) * 1.05,
+              (Math.random() - 0.45) * 0.48,
+              2.2 + Math.random() * 1.4
+            );
+          }
+        }
+
+        if (now < autoGaze.activeUntil) {
+          target.x = autoGaze.x;
+          target.y = autoGaze.y;
+        } else if (isVoiceLoading) {
+          target.x = 0.24;
+          target.y = -0.18;
+        } else if (now - lastMoveTime > 3500) {
           target.x = Math.sin(t * 0.45) * 0.45;
           target.y = Math.sin(t * 0.31 + 1.2) * 0.2;
         }
@@ -3117,6 +3552,20 @@
           }
         }
 
+        // Autonomous expressive gesture choreography (nod, tilt, wave, lean)
+        let gEnv = 0;
+        let gOsc = 0;
+        if (gestureStartTime >= 0 && !reducedMotion) {
+          const gu = (t - gestureStartTime) / gestureDuration;
+          if (gu >= 1) {
+            gestureStartTime = -1;
+            activeGesture = "none";
+          } else {
+            gEnv = Math.sin(gu * Math.PI);
+            gOsc = Math.sin(gu * Math.PI * (activeGesture === "wave" ? 4 : 2)) * gEnv;
+          }
+        }
+
         const fHeadTiltZ = fidgetKind === 0 ? fidgetDir * 0.14 * fidgetEnv : fidgetKind === 3 ? -fidgetDir * 0.06 * fidgetEnv : 0;
         const fHeadTiltX = fidgetKind === 0 ? -0.065 * fidgetEnv : fidgetKind === 2 ? 0.085 * fidgetNod : 0;
         const fHeadYaw = fidgetKind === 0 ? fidgetDir * 0.09 * fidgetEnv : fidgetKind === 3 ? fidgetDir * 0.11 * fidgetEnv : 0;
@@ -3124,19 +3573,41 @@
         const fBodyX = fidgetKind === 2 ? 0.03 * fidgetNod : fidgetKind === 1 ? -0.025 * fidgetEnv : 0;
         const fBodyY = fidgetKind === 3 ? fidgetDir * 0.055 * fidgetEnv : 0;
 
+        // Live speech cadence choreography
+        const speakHeadNod = voiceLevel * Math.sin(t * 7.8) * 0.075 * m;
+        const speakHeadYaw = voiceLevel * Math.sin(t * 3.1) * 0.05 * m;
+        const speakHeadTilt = voiceLevel * Math.cos(t * 4.2) * 0.04 * m;
+        const gHeadX =
+          activeGesture === "nod"
+            ? gOsc * 0.14
+            : activeGesture === "tilt"
+              ? -0.06 * gEnv
+              : activeGesture === "lean"
+                ? 0.05 * gEnv
+                : 0;
+        const gHeadZ =
+          activeGesture === "tilt"
+            ? 0.18 * gEnv
+            : activeGesture === "wave"
+              ? -0.08 * gEnv
+              : 0;
+        const gBodyX = activeGesture === "lean" ? 0.09 * gEnv : activeGesture === "nod" ? gOsc * 0.04 : 0;
+        const gBodyZ = activeGesture === "wave" ? -0.045 * gEnv : 0;
+
         const breathPhase = t * 1.6;
         const breathSine = Math.sin(breathPhase);
         const breathNorm = 0.5 + 0.5 * breathSine;
         const bob = breathSine * 0.09 * m;
-        robot.position.y = bob;
+        robot.position.y = bob + voiceLevel * 0.025;
+        robot.position.z = activeGesture === "lean" ? 0.18 * gEnv : 0;
 
-        head.rotation.y = look.x * 0.5 + fHeadYaw;
-        head.rotation.x = look.y * 0.42 + fHeadTiltX;
-        head.rotation.z = -look.x * 0.06 + Math.sin(t * 1.1) * 0.015 * m + fHeadTiltZ;
+        head.rotation.y = look.x * 0.5 + fHeadYaw + speakHeadYaw;
+        head.rotation.x = look.y * 0.42 + fHeadTiltX + speakHeadNod + gHeadX;
+        head.rotation.z = -look.x * 0.06 + Math.sin(t * 1.1) * 0.015 * m + fHeadTiltZ + speakHeadTilt + gHeadZ;
 
         body.rotation.y = look.x * 0.28 + fBodyY;
-        body.rotation.x = look.y * 0.12 + fBodyX;
-        body.rotation.z = fBodyZ;
+        body.rotation.x = look.y * 0.12 + fBodyX + gBodyX;
+        body.rotation.z = fBodyZ + gBodyZ;
 
         for (const arm of armStates) {
           const w = Math.sin(t * 2.0 + arm.phase);
@@ -3161,11 +3632,20 @@
                 ? 0.05 * fidgetNod
                 : 0;
 
-          arm.group.position.y = arm.restY + w * 0.13 * m - bob * 0.35 + shoulderLift;
+          const waveLift = activeGesture === "wave" && sideSign > 0 ? 0.42 * gEnv : 0;
+          const waveRoll = activeGesture === "wave" && sideSign > 0 ? 0.72 * gEnv + 0.28 * gOsc : 0;
+          const speechArmY = voiceLevel * Math.sin(t * 5.2 + arm.phase) * 0.08 * m;
+          const speechArmZ = voiceLevel * Math.cos(t * 4.4 + arm.phase) * 0.11 * sideSign * m;
+
+          arm.group.position.y = arm.restY + w * 0.13 * m - bob * 0.35 + shoulderLift + waveLift + speechArmY;
           arm.group.position.x = arm.restX + sideSign * look.x * -0.04 + (fidgetKind === 1 ? sideSign * 0.03 * fidgetEnv : 0);
-          arm.group.rotation.z = arm.restRz + w * 0.12 * sideSign * m + shoulderRoll;
-          arm.group.rotation.x = Math.sin(t * 1.3 + arm.phase) * 0.08 * m + shoulderPitch;
+          arm.group.rotation.z = arm.restRz + w * 0.12 * sideSign * m + shoulderRoll + waveRoll + speechArmZ;
+          arm.group.rotation.x = Math.sin(t * 1.3 + arm.phase) * 0.08 * m + shoulderPitch - voiceLevel * 0.12 * m;
         }
+
+        const targetMoodColor = MOOD_COLORS[currentMood] || MOOD_COLORS.curious;
+        moodColorSmoothed.lerp(targetMoodColor, Math.min(1, dt * 2.5));
+        computeRimLight.color.copy(moodColorSmoothed);
 
         const px = THREE.MathUtils.clamp(look.x * 0.075, -0.07, 0.07);
         const py = THREE.MathUtils.clamp(-look.y * 0.06, -0.06, 0.06);
@@ -3181,33 +3661,17 @@
           triggerEyeMoveSound(eyeDelta, px, py);
         }
 
-        if (t >= nextBlink && blinkStart < 0) {
-          blinkStart = t;
-          blinkDuration = 0.22 + Math.random() * 0.14;
-          blinkDepth = 0.89 + Math.random() * 0.06;
-          const delay = computeNextBlinkDelay(isDoubleBlink);
-          isDoubleBlink = delay < 0.45;
-          nextBlink = t + blinkDuration + delay;
-          if (modelsReady) {
-            triggerBlinkSound();
+        const eyeBlinkScales = blinkController.update(
+          t,
+          !isIdleNow || isVoiceSpeaking,
+          () => {
+            if (modelsReady) {
+              triggerBlinkSound();
+            }
           }
-        }
-        let eyeScaleY = 1;
-        if (blinkStart >= 0) {
-          const u = (t - blinkStart) / blinkDuration;
-          if (u >= 1) {
-            blinkStart = -1;
-          } else {
-            // Fast natural lid close, smoother organic reopen
-            const shaped =
-              u < 0.34
-                ? Math.sin((u / 0.34) * (Math.PI * 0.5))
-                : Math.cos(((u - 0.34) / 0.66) * (Math.PI * 0.5));
-            eyeScaleY = 1 - blinkDepth * shaped;
-          }
-        }
-        for (const eg of eyeGroups) {
-          eg.scale.y = eyeScaleY;
+        );
+        for (let i = 0; i < eyeGroups.length; i++) {
+          eyeGroups[i].scale.y = eyeBlinkScales[i % 2];
         }
 
         // Live voice reactivity from Web Audio AnalyserNode
@@ -3315,33 +3779,49 @@
         }
 
         // Subtle compute-linked "breathing" + randomized flicker on studio environment & lights
-        const isActiveCompute = now - lastMoveTime <= 3500 || isVoiceSpeaking;
-        const computeActivity = THREE.MathUtils.clamp(
-          (isActiveCompute ? 0.55 : 0.2) + voiceLevel * 0.65,
-          0,
-          1.2
+        const pointerActive = now - lastMoveTime <= 3500;
+        const rawComputeActivity = THREE.MathUtils.clamp(
+          (pointerActive ? 0.52 : 0.15) +
+            (isVoiceLoading ? 0.55 : 0) +
+            (isVoiceSpeaking ? 0.35 + voiceLevel * 0.65 : 0) +
+            Math.min(eyeDelta * 18, 0.25),
+          0.15,
+          1.35
         );
+        computeActivitySmoothed = THREE.MathUtils.damp(
+          computeActivitySmoothed,
+          reducedMotion ? 0 : rawComputeActivity,
+          3.4,
+          dt
+        );
+
+        let envBreathFactor = 1.0;
+        let breathWave = 0;
         if (reducedMotion) {
           envFlickerFactor = 1.0;
         } else {
           if (t >= nextFlickerTime) {
             flickerStart = t;
             flickerDuration = 0.1 + Math.random() * 0.16;
-            flickerDepth = 0.14 + Math.random() * 0.14;
+            flickerDepth = 0.12 + Math.random() * 0.14;
             flickerDouble = Math.random() < 0.42;
             nextFlickerTime = t + 1.8 + Math.random() * 3.6;
           }
-          const envBreath =
-            Math.sin(t * 0.9) * (0.065 + computeActivity * 0.055) +
-            breathSine * (0.035 + voiceLevel * 0.05);
-          const busRipple =
+          envBreathPhase += dt * (0.78 + computeActivitySmoothed * 1.15);
+          breathWave =
+            Math.sin(envBreathPhase) * 0.68 +
+            Math.sin(envBreathPhase * 0.5 + 0.85) * 0.32;
+          envBreathFactor =
             1.0 +
-            envBreath +
-            computeActivity * 0.09 +
-            Math.sin(t * 6.7) * 0.018 +
-            Math.sin(t * 15.3) * 0.01 +
-            (Math.random() - 0.5) * 0.012;
-          let targetEnv = busRipple;
+            breathWave * (0.048 + computeActivitySmoothed * 0.145) +
+            breathSine * (0.025 + voiceLevel * 0.045);
+
+          const busRipple =
+            Math.sin(t * 6.7) * 0.016 +
+            Math.sin(t * 15.3) * 0.009 +
+            (Math.random() - 0.5) * 0.01;
+          let targetEnv =
+            (1.0 + computeActivitySmoothed * 0.11 + busRipple) * envBreathFactor;
           if (flickerStart >= 0) {
             const u = (t - flickerStart) / flickerDuration;
             if (u >= 1) {
@@ -3353,18 +3833,66 @@
               targetEnv -= flickerDepth * dipWave;
             }
           }
-          envFlickerFactor = THREE.MathUtils.damp(envFlickerFactor, targetEnv, 18, dt);
+          targetEnv = THREE.MathUtils.clamp(targetEnv, 0.65, 1.45);
+          envFlickerFactor = THREE.MathUtils.damp(envFlickerFactor, targetEnv, 14, dt);
         }
-        scene.environmentIntensity = envFlickerFactor;
+
+        const studioBreathEnergy = 0.85 + 0.15 * envBreathFactor;
+        const metallicCatchGain =
+          0.92 +
+          0.08 * envFlickerFactor +
+          computeActivitySmoothed * (0.14 + 0.12 * Math.max(0, breathWave));
+        scene.environmentIntensity = envFlickerFactor * (0.94 + 0.06 * envBreathFactor);
         if (scene.environmentRotation) {
-          scene.environmentRotation.y = reducedMotion
-            ? 0
-            : Math.sin(t * 0.45) * 0.06 * envFlickerFactor;
+          if (reducedMotion) {
+            scene.environmentRotation.set(0, 0, 0);
+          } else {
+            const sweepAmp = 0.055 + computeActivitySmoothed * 0.115;
+            scene.environmentRotation.y =
+              Math.sin(envBreathPhase * 0.42) * sweepAmp * envFlickerFactor;
+            scene.environmentRotation.x =
+              Math.cos(envBreathPhase * 0.31) * sweepAmp * 0.45 * envFlickerFactor;
+            scene.environmentRotation.z =
+              Math.sin(envBreathPhase * 0.23 + 0.7) * sweepAmp * 0.25 * envFlickerFactor;
+          }
         }
-        hemiLight.intensity = 2.3 * (0.38 + 0.62 * envFlickerFactor);
-        keyLight.intensity = 0.55 * (0.2 + 0.85 * envFlickerFactor);
-        keyLight.position.x = -3 + Math.sin(t * 0.75) * 0.35 * m * envFlickerFactor;
-        hazeMat.opacity = 0.06 * (0.7 + 0.3 * envFlickerFactor);
+        for (const entry of metallicSheenMats) {
+          entry.mat.envMapIntensity =
+            entry.baseEnv *
+            (1 + (metallicCatchGain - 1) * entry.weight) *
+            (0.86 + 0.14 * envFlickerFactor);
+        }
+        for (const rimEntry of rimShellMats) {
+          rimEntry.mat.uniforms.uStrength.value =
+            rimEntry.baseStrength *
+            (0.8 + 0.2 * envFlickerFactor + computeActivitySmoothed * 0.32 * envBreathFactor);
+        }
+        hemiLight.intensity =
+          2.3 * (0.36 + 0.64 * envFlickerFactor) * studioBreathEnergy;
+        keyLight.intensity =
+          0.55 *
+          (0.22 + (0.82 + computeActivitySmoothed * 0.28) * envFlickerFactor) *
+          studioBreathEnergy;
+        keyLight.position.x =
+          -3 +
+          Math.sin(envBreathPhase * 0.62) *
+            (0.28 + computeActivitySmoothed * 0.42) *
+            m *
+            envFlickerFactor;
+        keyLight.position.y =
+          4 +
+          Math.cos(envBreathPhase * 0.48) *
+            (0.18 + computeActivitySmoothed * 0.28) *
+            m *
+            envFlickerFactor;
+        computeRimLight.intensity =
+          0.42 *
+          (0.45 + computeActivitySmoothed * 0.85) *
+          envFlickerFactor *
+          studioBreathEnergy;
+        computeRimLight.position.x =
+          3.2 + Math.cos(envBreathPhase * 0.55) * 0.55 * m * envFlickerFactor;
+        hazeMat.opacity = 0.06 * (0.68 + 0.32 * envFlickerFactor);
 
         const dustAttr = dustGeo.attributes.position;
         for (let i = 0; i < DUST_COUNT; i++) {

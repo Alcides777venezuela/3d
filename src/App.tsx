@@ -12,6 +12,8 @@ import { TrustedSection } from './components/TrustedSection';
 import { BestSellersSection } from './components/BestSellersSection';
 import { CoreFeaturesSection } from './components/CoreFeaturesSection';
 import { BloomSection } from './components/BloomSection';
+import { BespokeArchitectureSection } from './components/BespokeArchitectureSection';
+import { HeroSection } from './components/HeroSection';
 
 const FEATURES = [
   {
@@ -67,6 +69,8 @@ export default function App() {
       <BestSellersSection />
       <CoreFeaturesSection />
       <BloomSection />
+      <BespokeArchitectureSection />
+      <HeroSection />
     </>
   );
 }
