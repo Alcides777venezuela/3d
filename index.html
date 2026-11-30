@@ -1187,8 +1187,8 @@
               aria-label="Hugging Face Speech Synthesis Space"
               title="Hugging Face Speech Synthesis Space"
             >
+              <option value="gemini-tts">Gemini Stream PCM (16kHz Fast)</option>
               <option value="edge-tts">HF · Edge-TTS (Ultra-Fast)</option>
-              <option value="gemini-tts">Gemini Stream PCM (Fast)</option>
               <option value="supertonic-66m">HF · Supertonic-66M (Quantized)</option>
               <option value="qwen3-tts">HF · Qwen3-TTS</option>
               <option value="chatterbox">HF · Chatterbox</option>
@@ -2867,21 +2867,8 @@
         pcmNextPlayTime = 0;
       }
 
-      function schedulePcmChunk(base64Pcm, sampleRate, onLastEnded) {
-        if (!audioCtx || !voiceGainNode) return;
-        const raw = base64ToUint8Array(base64Pcm);
-        const sampleCount = Math.floor(raw.byteLength / 2);
-        if (sampleCount <= 0) return;
-
-        const view = new DataView(raw.buffer, raw.byteOffset, sampleCount * 2);
-        const floatBuf = new Float32Array(sampleCount);
-        for (let i = 0; i < sampleCount; i++) {
-          floatBuf[i] = view.getInt16(i * 2, true) / 32768;
-        }
-
-        const audioBuffer = audioCtx.createBuffer(1, sampleCount, sampleRate || 24000);
-        audioBuffer.copyToChannel(floatBuf, 0);
-
+      function scheduleAudioBuffer(audioBuffer, onLastEnded) {
+        if (!audioCtx || !voiceGainNode || !audioBuffer) return;
         const src = audioCtx.createBufferSource();
         src.buffer = audioBuffer;
         src.connect(voiceGainNode);
@@ -2902,6 +2889,23 @@
           }
         };
         src.start(startAt);
+      }
+
+      function schedulePcmChunk(base64Pcm, sampleRate, onLastEnded) {
+        if (!audioCtx || !voiceGainNode) return;
+        const raw = base64ToUint8Array(base64Pcm);
+        const sampleCount = Math.floor(raw.byteLength / 2);
+        if (sampleCount <= 0) return;
+
+        const view = new DataView(raw.buffer, raw.byteOffset, sampleCount * 2);
+        const floatBuf = new Float32Array(sampleCount);
+        for (let i = 0; i < sampleCount; i++) {
+          floatBuf[i] = view.getInt16(i * 2, true) / 32768;
+        }
+
+        const audioBuffer = audioCtx.createBuffer(1, sampleCount, sampleRate || 16000);
+        audioBuffer.copyToChannel(floatBuf, 0);
+        scheduleAudioBuffer(audioBuffer, onLastEnded);
       }
 
       function stopIrisVoice() {
@@ -2936,7 +2940,7 @@
         syncAmbientGain();
 
         const cleanInput = customText.trim();
-        const selectedEngine = voiceEngineSelect.value || "edge-tts";
+        const selectedEngine = voiceEngineSelect.value || "gemini-tts";
         const selectedVoice = voiceNameSelect.value || "";
         const detectedLang = cleanInput
           ? /\b(hello|hi|iris|assistant|ready|how|what|why|who|please|thank|your|tell)\b/i.test(
@@ -3040,7 +3044,7 @@
                 showIrisBubble(finalReply, `${evt.engine || selectedEngine} · ${mood}`);
                 updateVoiceUI("Iris está hablando...", false);
               }
-              schedulePcmChunk(evt.dataBase64, evt.sampleRate || 24000, finishPlayback);
+              schedulePcmChunk(evt.dataBase64, evt.sampleRate || 16000, finishPlayback);
               return;
             }
 
@@ -3053,26 +3057,14 @@
               if (controller.signal.aborted) return;
 
               audioScheduled = true;
-              const source = audioCtx.createBufferSource();
-              source.buffer = audioBuffer;
-              source.connect(voiceGainNode);
-              activeVoiceSource = source;
-              isVoiceLoading = false;
-              isVoiceSpeaking = true;
-              syncAmbientGain();
-              showIrisBubble(finalReply, `${evt.engine || selectedEngine} · ${mood}`);
-              updateVoiceUI("Iris está hablando...", false);
-
-              source.onended = () => {
-                if (activeVoiceSource === source) {
-                  activeVoiceSource = null;
-                  finishPlayback();
-                }
-                try {
-                  source.disconnect();
-                } catch {}
-              };
-              source.start(0);
+              if (!isVoiceSpeaking) {
+                isVoiceLoading = false;
+                isVoiceSpeaking = true;
+                syncAmbientGain();
+                showIrisBubble(finalReply, `${evt.engine || selectedEngine} · ${mood}`);
+                updateVoiceUI("Iris está hablando...", false);
+              }
+              scheduleAudioBuffer(audioBuffer, finishPlayback);
               return;
             }
 

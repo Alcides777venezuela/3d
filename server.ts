@@ -310,7 +310,7 @@ async function synthesizeWithEngine(
     const speaker = allowed.has(requestedVoice) ? requestedVoice : "F1";
     const { buffer, contentType } = await callGradioSpaceAudio(
       space,
-      [text, 1.1, speaker, 3, 0.12, 180],
+      [text, 1.14, speaker, 2, 0.08, 140],
       8000
     );
     return {
@@ -408,6 +408,23 @@ async function synthesizeWithEngine(
   };
 }
 
+function downsamplePcm24to16(pcm24: Buffer): Buffer {
+  const inSamples = Math.floor(pcm24.byteLength / 2);
+  if (inSamples < 3) return pcm24;
+  const groups = Math.floor(inSamples / 3);
+  const outBuf = Buffer.allocUnsafe(groups * 4);
+  for (let g = 0; g < groups; g++) {
+    const base = g * 3;
+    const s0 = pcm24.readInt16LE(base * 2);
+    const s1 = pcm24.readInt16LE((base + 1) * 2);
+    const s2 = pcm24.readInt16LE((base + 2) * 2);
+    const interp = Math.max(-32768, Math.min(32767, Math.round((s1 + s2) * 0.5)));
+    outBuf.writeInt16LE(s0, g * 4);
+    outBuf.writeInt16LE(interp, g * 4 + 2);
+  }
+  return outBuf;
+}
+
 async function streamGeminiTtsPcm(
   text: string,
   requestedVoice: string,
@@ -415,7 +432,7 @@ async function streamGeminiTtsPcm(
   onChunk: (base64Pcm: string, engineLabel: string) => void
 ): Promise<number> {
   const voiceName = ALLOWED_GEMINI_VOICES.has(requestedVoice) ? requestedVoice : "Kore";
-  const engineLabel = `gemini-3.8-flash-lite-tts (${voiceName} PCM)`;
+  const engineLabel = `gemini-3.8-flash-lite-tts (${voiceName} 16kHz PCM)`;
   const ai = getAiClient();
   const responseStream = await ai.models.generateContentStream({
     model: "gemini-3.8-flash-lite-tts",
@@ -445,11 +462,28 @@ async function streamGeminiTtsPcm(
   });
 
   let chunkCount = 0;
+  let residualBytes = Buffer.alloc(0);
   for await (const chunk of responseStream) {
     const data = chunk.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
     if (data) {
+      const combined = Buffer.concat([residualBytes, Buffer.from(data, "base64")]);
+      const usableSamples = Math.floor(combined.byteLength / 6) * 3;
+      const usableBytes = usableSamples * 2;
+      if (usableBytes > 0) {
+        const downsampled = downsamplePcm24to16(combined.subarray(0, usableBytes));
+        residualBytes = combined.subarray(usableBytes);
+        chunkCount += 1;
+        onChunk(downsampled.toString("base64"), engineLabel);
+      } else {
+        residualBytes = combined;
+      }
+    }
+  }
+  if (residualBytes.byteLength >= 6) {
+    const usableBytes = Math.floor(residualBytes.byteLength / 6) * 6;
+    if (usableBytes > 0) {
       chunkCount += 1;
-      onChunk(data, engineLabel);
+      onChunk(downsamplePcm24to16(residualBytes.subarray(0, usableBytes)).toString("base64"), engineLabel);
     }
   }
   if (chunkCount === 0) {
@@ -850,6 +884,62 @@ async function startServer(): Promise<void> {
       let emittedTextLen = 0;
       let metaStarted = false;
 
+      // Clause-level TTS pipelining state: start synthesizing Clause 1 before LLM stream finishes
+      let clause1Text = "";
+      let clause1Started = false;
+      const queuedClause1Events: Array<Record<string, unknown>> = [];
+      let clause1FlushReady = false;
+      let clause1Promise: Promise<void> | null = null;
+
+      const startClauseSynthesis = (textForClause: string, styleNote: string): Promise<void> => {
+        if (requestedEngine === "gemini-tts") {
+          return streamGeminiTtsPcm(textForClause, requestedVoice, styleNote, (dataBase64, engineLabel) => {
+            const evt = {
+              type: "pcm",
+              sampleRate: 16000,
+              engine: engineLabel,
+              dataBase64,
+            };
+            if (clause1FlushReady) writeEvent(evt);
+            else queuedClause1Events.push(evt);
+          }).then(
+            () => undefined,
+            async (pcmErr) => {
+              console.info(
+                "Gemini PCM clause fallback to edge-tts:",
+                pcmErr instanceof Error ? pcmErr.message : String(pcmErr)
+              );
+              const entry = await synthesizeWithFallbackCached("edge-tts", textForClause, lang, "", styleNote);
+              const evt = {
+                type: "audio",
+                engine: entry.engineLabel,
+                mime: entry.contentType,
+                dataBase64: entry.buffer.toString("base64"),
+              };
+              if (clause1FlushReady) writeEvent(evt);
+              else queuedClause1Events.push(evt);
+            }
+          );
+        }
+
+        return synthesizeWithFallbackCached(
+          requestedEngine,
+          textForClause,
+          lang,
+          requestedVoice,
+          styleNote
+        ).then((entry) => {
+          const evt = {
+            type: "audio",
+            engine: entry.engineLabel,
+            mime: entry.contentType,
+            dataBase64: entry.buffer.toString("base64"),
+          };
+          if (clause1FlushReady) writeEvent(evt);
+          else queuedClause1Events.push(evt);
+        });
+      };
+
       const ai = getAiClient();
       const textStream = await ai.models.generateContentStream({
         model: "gemini-3.1-flash-lite",
@@ -872,6 +962,19 @@ async function startServer(): Promise<void> {
             const delta = visibleSlice.slice(emittedTextLen);
             emittedTextLen = visibleSlice.length;
             writeEvent({ type: "delta", text: delta });
+          }
+
+          // Pipeline trigger: for streaming PCM, launch Clause 1 synthesis in parallel as soon as first phrase lands
+          if (requestedEngine === "gemini-tts" && !clause1Started) {
+            const clauseMatch = visibleSlice.match(/^([\s\S]{20,}?[.!?,;:])(?=\s|$)/);
+            if (clauseMatch?.[1]) {
+              const candidateClause = sanitizeText(clauseMatch[1], 180);
+              if (candidateClause.length >= 16) {
+                clause1Started = true;
+                clause1Text = candidateClause;
+                clause1Promise = startClauseSynthesis(candidateClause, "Natural warm expressive cadence");
+              }
+            }
           }
         }
       }
@@ -912,13 +1015,67 @@ async function startServer(): Promise<void> {
 
       const styleNote = `Tone aligned with ${mood} mood`;
 
-      // If Gemini Stream PCM is selected, stream raw 24kHz L16 PCM chunks progressively
+      if (clause1Started && clause1Promise) {
+        const remainder = reply.startsWith(clause1Text)
+          ? reply.slice(clause1Text.length).trim()
+          : "";
+        const hasClause2 = remainder.length > 6;
+
+        // Start Clause 2 immediately in parallel while flushing Clause 1 audio chunks!
+        let clause2Promise: Promise<Array<Record<string, unknown>>> | null = null;
+        if (hasClause2) {
+          const c2Events: Array<Record<string, unknown>> = [];
+          clause2Promise = (async () => {
+            if (requestedEngine === "gemini-tts") {
+              try {
+                await streamGeminiTtsPcm(remainder, requestedVoice, styleNote, (dataBase64, engineLabel) => {
+                  c2Events.push({ type: "pcm", sampleRate: 16000, engine: engineLabel, dataBase64 });
+                });
+                return c2Events;
+              } catch {
+                // fallback to edge-tts below
+              }
+            }
+            const entry = await synthesizeWithFallbackCached(
+              requestedEngine === "gemini-tts" ? "edge-tts" : requestedEngine,
+              remainder,
+              lang,
+              requestedEngine === "gemini-tts" ? "" : requestedVoice,
+              styleNote
+            );
+            c2Events.push({
+              type: "audio",
+              engine: entry.engineLabel,
+              mime: entry.contentType,
+              dataBase64: entry.buffer.toString("base64"),
+            });
+            return c2Events;
+          })();
+        }
+
+        clause1FlushReady = true;
+        for (const evt of queuedClause1Events) writeEvent(evt);
+        queuedClause1Events.length = 0;
+        await clause1Promise;
+
+        if (clause2Promise) {
+          const c2Events = await clause2Promise;
+          for (const evt of c2Events) writeEvent(evt);
+        }
+
+        writeEvent({ type: "done" });
+        res.end();
+        return;
+      }
+
+      // Single-clause fallback when reply had no mid-sentence delimiter
+      clause1FlushReady = true;
       if (requestedEngine === "gemini-tts") {
         try {
           await streamGeminiTtsPcm(reply, requestedVoice, styleNote, (dataBase64, engineLabel) => {
             writeEvent({
               type: "pcm",
-              sampleRate: 24000,
+              sampleRate: 16000,
               engine: engineLabel,
               dataBase64,
             });
