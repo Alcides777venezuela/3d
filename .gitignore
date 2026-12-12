@@ -6,3 +6,7 @@ coverage/
 *.log
 .env*
 !.env.example
+
+# Iris private local memory (never upload)
+data/
+iris-memory.json

@@ -1,13 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Brain,
   FileText,
   Film,
   Image as ImageIcon,
   LoaderCircle,
   Mic,
   Paperclip,
+  Plus,
   Send,
   Square,
+  Trash2,
   Volume2,
   Waves,
   X,
@@ -23,8 +26,10 @@ import {
  *      { type: 'thought', reply, mood, gesture, gazeX, gazeY }
  *      { type: 'pcm', sampleRate: 16000, engine, dataBase64 }   // raw PCM16LE mono
  *      { type: 'audio', engine, mime, dataBase64 }              // encoded audio file
+ *      { type: 'memory', saved, rejectedSensitive }
  *      { type: 'done' }
  *      { type: 'error', status, error }
+ *  - GET/POST/DELETE /api/iris/memory -> private local memories
  */
 
 type Lang = 'es' | 'en';
@@ -40,6 +45,13 @@ interface EngineOption {
 interface ChatMessage {
   role: 'user' | 'iris';
   text: string;
+}
+
+interface IrisMemory {
+  id: string;
+  text: string;
+  source: 'manual' | 'explicit' | 'auto';
+  createdAt: string;
 }
 
 type AttachmentKind = 'image' | 'video' | 'document';
@@ -92,6 +104,7 @@ type StreamEvent =
   | { type: 'thought'; reply?: string; mood?: string; gesture?: string }
   | { type: 'pcm'; sampleRate?: number; engine?: string; dataBase64?: string }
   | { type: 'audio'; engine?: string; mime?: string; dataBase64?: string }
+  | { type: 'memory'; saved?: string[]; rejectedSensitive?: boolean }
   | { type: 'done' }
   | { type: 'error'; status?: number; error?: string };
 
@@ -180,6 +193,20 @@ const COPY = {
     fileTooLarge: (name: string, maxMb: number) =>
       `"${name}" es demasiado grande (máximo ${maxMb} MB). Para videos grandes hará falta una segunda fase con subida por partes.`,
     interruptHint: 'Puedes interrumpirla hablando o escribiendo de nuevo.',
+    memoryTitle: 'Lo que Iris recuerda de ti',
+    memoryPrivacy:
+      'Su memoria es privada y local: se guarda solo en este equipo, nunca se sube a GitHub, y puedes borrarla cuando quieras. Iris no guarda claves ni datos sensibles.',
+    memoryEmpty: 'Todavía no recuerda nada. Dile “recuerda que…” o añade un recuerdo aquí.',
+    memoryPlaceholder: 'Añade un recuerdo, ej.: Le gusta el café sin azúcar',
+    memoryAdd: 'Añadir recuerdo',
+    memoryDelete: 'Borrar recuerdo',
+    memoryDeleteAll: 'Borrar toda la memoria',
+    memoryDeleteAllConfirm: '¿Borrar todos los recuerdos de Iris? No se puede deshacer.',
+    memorySaved: (text: string) => `Guardé en mi memoria: ${text}`,
+    memoryRejected:
+      'Eso no lo guardé: Iris no almacena claves ni datos sensibles.',
+    memoryError: 'No pude acceder a la memoria de Iris. Verifica que el servidor esté corriendo.',
+    memorySource: { manual: 'manual', explicit: 'le pediste recordarlo', auto: 'aprendido' } as Record<IrisMemory['source'], string>,
   },
   en: {
     eyebrow: 'Iris · Voice assistant',
@@ -219,6 +246,19 @@ const COPY = {
     fileTooLarge: (name: string, maxMb: number) =>
       `"${name}" is too large (max ${maxMb} MB). Large videos will need a second phase with chunked uploads.`,
     interruptHint: 'You can interrupt her by speaking or typing again.',
+    memoryTitle: 'What Iris remembers about you',
+    memoryPrivacy:
+      'Her memory is private and local: it stays on this device, is never uploaded to GitHub, and you can erase it anytime. Iris does not store secrets or sensitive data.',
+    memoryEmpty: 'She does not remember anything yet. Tell her “remember that…” or add a memory here.',
+    memoryPlaceholder: 'Add a memory, e.g. Likes coffee without sugar',
+    memoryAdd: 'Add memory',
+    memoryDelete: 'Delete memory',
+    memoryDeleteAll: 'Erase all memory',
+    memoryDeleteAllConfirm: 'Erase all of Iris’s memories? This cannot be undone.',
+    memorySaved: (text: string) => `Saved to my memory: ${text}`,
+    memoryRejected: 'I did not save that: Iris does not store secrets or sensitive data.',
+    memoryError: 'I could not reach Iris’s memory. Make sure the server is running.',
+    memorySource: { manual: 'manual', explicit: 'you asked her to remember', auto: 'learned' } as Record<IrisMemory['source'], string>,
   },
 } as const;
 
@@ -294,6 +334,9 @@ export function IrisVoiceSection() {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [micSupported] = useState<boolean>(() => getSpeechRecognitionCtor() !== null);
   const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
+  const [memories, setMemories] = useState<IrisMemory[]>([]);
+  const [memoryInput, setMemoryInput] = useState('');
+  const [memoryNotice, setMemoryNotice] = useState<string | null>(null);
 
   const copy = COPY[lang];
   const engine = engines.find((e) => e.key === engineKey) ?? engines[0];
@@ -348,6 +391,65 @@ export function IrisVoiceSection() {
       cancelled = true;
     };
   }, []);
+
+  const loadMemories = useCallback(async () => {
+    try {
+      const res = await fetch('/api/iris/memory');
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = (await res.json()) as { memories?: IrisMemory[] };
+      setMemories(Array.isArray(data.memories) ? data.memories : []);
+    } catch {
+      // Memory panel simply stays empty if the server is unreachable.
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadMemories();
+  }, [loadMemories]);
+
+  const addMemoryManually = useCallback(async () => {
+    const text = memoryInput.trim();
+    if (!text) return;
+    try {
+      const res = await fetch('/api/iris/memory', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text }),
+      });
+      const data = (await res.json()) as { memories?: IrisMemory[]; error?: string };
+      if (!res.ok) throw new Error(data.error ?? `HTTP ${res.status}`);
+      setMemories(data.memories ?? []);
+      setMemoryInput('');
+      setMemoryNotice(COPY[lang].memorySaved(text));
+    } catch {
+      setMemoryNotice(COPY[lang].memoryRejected);
+    }
+  }, [lang, memoryInput]);
+
+  const deleteMemory = useCallback(async (id: string) => {
+    try {
+      const res = await fetch(`/api/iris/memory/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+      });
+      const data = (await res.json()) as { memories?: IrisMemory[] };
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      setMemories(data.memories ?? []);
+    } catch {
+      setMemoryNotice(COPY[lang].memoryError);
+    }
+  }, [lang]);
+
+  const deleteAllMemories = useCallback(async () => {
+    if (!window.confirm(COPY[lang].memoryDeleteAllConfirm)) return;
+    try {
+      const res = await fetch('/api/iris/memory', { method: 'DELETE' });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      setMemories([]);
+      setMemoryNotice(null);
+    } catch {
+      setMemoryNotice(COPY[lang].memoryError);
+    }
+  }, [lang]);
 
   // Keep the selected voice valid when engine/language/catalog changes.
   useEffect(() => {
@@ -643,6 +745,14 @@ export function IrisVoiceSection() {
               if (event.engine) setLastEngineLabel(event.engine);
               if (event.dataBase64) void enqueueEncodedAudio(event.dataBase64, generation);
               break;
+            case 'memory':
+              if (event.saved && event.saved.length > 0) {
+                setMemoryNotice(event.saved.map((text) => COPY[lang].memorySaved(text)).join(' '));
+                void loadMemories();
+              } else if (event.rejectedSensitive) {
+                setMemoryNotice(COPY[lang].memoryRejected);
+              }
+              break;
             case 'error':
               sawError = true;
               setErrorMessage(friendlyError(event.status, event.error ?? '', lang));
@@ -720,6 +830,7 @@ export function IrisVoiceSection() {
       enqueuePcm,
       ensureAudioContext,
       lang,
+      loadMemories,
       messages,
       setStatusBoth,
       stopAll,
@@ -908,6 +1019,88 @@ export function IrisVoiceSection() {
                 ))}
               </select>
             </div>
+          </div>
+
+          {/* Private local memory */}
+          <div className="mt-8 w-full max-w-md rounded-3xl border border-white/10 bg-white/[0.04] p-4 text-left backdrop-blur lg:max-w-none md:p-5">
+            <h3 className="flex items-center gap-2 text-sm font-semibold text-white">
+              <Brain className="h-4 w-4 text-fuchsia-300" aria-hidden="true" />
+              {copy.memoryTitle}
+            </h3>
+            <p className="mt-2 text-xs leading-relaxed text-white/50">{copy.memoryPrivacy}</p>
+
+            {memoryNotice && (
+              <p aria-live="polite" className="mt-3 rounded-xl border border-fuchsia-400/25 bg-fuchsia-500/10 px-3 py-2 text-xs leading-relaxed text-fuchsia-100">
+                {memoryNotice}
+              </p>
+            )}
+
+            {memories.length === 0 ? (
+              <p className="mt-3 text-sm text-white/45">{copy.memoryEmpty}</p>
+            ) : (
+              <ul className="mt-3 max-h-56 space-y-2 overflow-y-auto pr-1" aria-label={copy.memoryTitle}>
+                {memories.map((memory) => (
+                  <li
+                    key={memory.id}
+                    className="flex items-start gap-2 rounded-xl border border-white/10 bg-white/[0.05] px-3 py-2"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <p className="text-sm leading-snug text-white/90">{memory.text}</p>
+                      <p className="mt-0.5 text-[11px] text-white/40">
+                        {copy.memorySource[memory.source]}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void deleteMemory(memory.id)}
+                      aria-label={`${copy.memoryDelete}: ${memory.text}`}
+                      className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-white/60 transition hover:bg-red-500/20 hover:text-red-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-300/70"
+                    >
+                      <Trash2 className="h-4 w-4" aria-hidden="true" />
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+
+            <form
+              className="mt-3 flex items-center gap-2"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void addMemoryManually();
+              }}
+            >
+              <label htmlFor="iris-memory-input" className="sr-only">
+                {copy.memoryPlaceholder}
+              </label>
+              <input
+                id="iris-memory-input"
+                value={memoryInput}
+                maxLength={280}
+                placeholder={copy.memoryPlaceholder}
+                onChange={(e) => setMemoryInput(e.target.value)}
+                className="min-h-11 min-w-0 flex-1 rounded-xl border border-white/15 bg-white/5 px-3 py-2 text-sm text-white placeholder:text-white/35 outline-none transition focus-visible:border-white/50 focus-visible:ring-2 focus-visible:ring-fuchsia-400/60"
+              />
+              <button
+                type="submit"
+                disabled={!memoryInput.trim()}
+                aria-label={copy.memoryAdd}
+                className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-white transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-fuchsia-400/70 disabled:cursor-not-allowed disabled:opacity-40"
+                style={{ background: 'linear-gradient(137deg, #FF3D77 0%, #FF9D3C 100%)' }}
+              >
+                <Plus className="h-5 w-5" aria-hidden="true" />
+              </button>
+            </form>
+
+            {memories.length > 0 && (
+              <button
+                type="button"
+                onClick={() => void deleteAllMemories()}
+                className="mt-3 text-xs font-medium text-red-300/90 underline-offset-4 transition hover:text-red-200 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-300/70"
+              >
+                {copy.memoryDeleteAll}
+              </button>
+            )}
           </div>
         </div>
 

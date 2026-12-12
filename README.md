@@ -78,3 +78,41 @@ de procesamiento) en vez de base64 inline.
   en otros navegadores se usa el cuadro de texto).
 - La respuesta hablada es breve a propósito para que la conversación se
   sienta rápida; con adjuntos Iris se extiende un poco más.
+
+## El alma de Iris
+
+[`IRIS_SOUL.md`](IRIS_SOUL.md) es la fuente única de su personalidad:
+quién es, sus valores, tono, humor, cómo saluda y acompaña, cómo usa su
+memoria, cómo aprecia imágenes/documentos/videos y sus límites. El
+servidor carga el bloque marcado de ese documento y lo inyecta en los
+prompts de `/api/iris/stream` y `/api/iris/think`, así que editar el alma
+cambia cómo se comporta Iris sin tocar código.
+
+Dirección del proyecto: Iris primero es una **compañera personal** que
+convive, recuerda y conecta; cuando esa base esté madura, se replicará
+como asistente para negocios manteniendo la misma calidez.
+
+## Memoria privada
+
+Iris recuerda lo durable: tu nombre, gustos, preferencias y proyectos,
+además de lo que le pidas explícitamente con «recuerda que…». La
+extracción es conservadora y transparente (sin llamadas extra al modelo):
+solo guarda frases durables en primera persona y te avisa en la interfaz
+cuando guarda algo.
+
+- **Dónde vive:** en un archivo local `data/iris-memory.json`, ignorado
+  por git. Nunca se sube a GitHub ni a ningún servicio; solo se inyectan
+  los recuerdos relevantes en el prompt de cada conversación.
+- **Qué no guarda:** claves, contraseñas, documentos de identidad, datos
+  bancarios ni detalles de salud, aunque se lo pidas.
+- **Límites:** máximo 200 recuerdos de 280 caracteres.
+- **Control total:** en el panel «Lo que Iris recuerda de ti» puedes ver
+  cada recuerdo, añadir uno manualmente, borrar uno o borrar toda la
+  memoria. También por API: `GET/POST /api/iris/memory`,
+  `DELETE /api/iris/memory/:id` y `DELETE /api/iris/memory`.
+- **Borrarla a mano:** elimina el archivo `data/iris-memory.json` con el
+  servidor detenido.
+
+Sin `GEMINI_API_KEY` la memoria igual funciona (guardar, listar y borrar);
+lo que no se puede verificar sin clave es la conversación de extremo a
+extremo usando esos recuerdos.
