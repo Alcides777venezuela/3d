@@ -40,7 +40,8 @@ bun run build      # build de producción del frontend (dist/)
   Speech API (con fallback a texto), estados escucha/pensando/hablando,
   transcripción en vivo, reproducción en cola del audio en streaming,
   botón de detener, interrupción (barge-in) al hablar/escribir de nuevo,
-  selector de idioma, motor y voz, y adjuntos con vista previa.
+  selector de idioma, motor y voz, adjuntos con vista previa, escucha
+  continua opt-in con VAD y cámara en vivo con captura explícita de foto.
 - **Backend** (`server.ts`, Express):
   - `GET /api/iris/spaces` — catálogo de motores/vozes.
   - `POST /api/iris/stream` — NDJSON en streaming: eventos `delta`,
@@ -72,10 +73,31 @@ dé su apreciación con voz.
 hará falta subirlos con la Files API de Gemini (subida por partes y espera
 de procesamiento) en vez de base64 inline.
 
+## Presencia viva: escucha continua y cámara
+
+Ambas son **opt-in** y se pueden apagar en cualquier momento; la interfaz
+muestra claramente cuándo están activas.
+
+- **Escucha continua**: al activarla, Iris escucha con el micrófono
+  (cancelación de eco, supresión de ruido y ganancia automática cuando el
+  navegador lo permite), detecta tu voz con un VAD ligero en el cliente
+  (umbral adaptativo al ruido de fondo) y envía el turno al detectar tu
+  silencio. Si hablas mientras Iris piensa o responde, la interrumpe
+  (barge-in por voz) y te escucha. Para evitar que se interrumpa con su
+  propio eco, mientras habla exige un umbral más alto y una breve gracia
+  al empezar su audio; aun así, con altavoces a volumen alto puede haber
+  falsos positivos ocasionales: usar audífonos lo reduce casi a cero.
+- **Cámara**: vista previa en vivo y botón para capturar una foto. Iris
+  **no graba ni recibe video continuo**: solo ve el fotograma que captures
+  explícitamente, que viaja como imagen adjunta por el flujo de visión
+  existente. Al apagar la cámara se libera el stream.
+
 ## Notas
 
 - El reconocimiento de voz depende del navegador (Chrome/Edge lo soportan;
-  en otros navegadores se usa el cuadro de texto).
+  en otros navegadores se usa el cuadro de texto). Sin reconocimiento, la
+  escucha continua se degrada con un mensaje claro y el modo texto/toque
+  sigue funcionando.
 - La respuesta hablada es breve a propósito para que la conversación se
   sienta rápida; con adjuntos Iris se extiende un poco más.
 

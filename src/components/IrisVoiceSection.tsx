@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Brain,
+  Camera,
+  CameraOff,
+  Ear,
   FileText,
   Film,
   Image as ImageIcon,
@@ -193,6 +196,17 @@ const COPY = {
     fileTooLarge: (name: string, maxMb: number) =>
       `"${name}" es demasiado grande (máximo ${maxMb} MB). Para videos grandes hará falta una segunda fase con subida por partes.`,
     interruptHint: 'Puedes interrumpirla hablando o escribiendo de nuevo.',
+    continuousStart: 'Activar escucha continua',
+    continuousStop: 'Desactivar escucha continua',
+    continuousOn: 'Escucha continua activa: Iris te está escuchando. Habla y ella responderá al detectar tu silencio; si hablas mientras ella responde, se detendrá para escucharte.',
+    continuousOff: 'Escucha continua apagada. Actívala solo si quieres conversar sin tocar el micrófono cada vez; puedes apagarla cuando quieras.',
+    continuousUnsupported: 'La escucha continua necesita reconocimiento de voz y micrófono en este navegador. Puedes seguir escribiendo o usando el micrófono por toque si está disponible.',
+    cameraStart: 'Activar cámara',
+    cameraStop: 'Apagar cámara',
+    cameraCapture: 'Capturar foto para Iris',
+    cameraHint: 'La cámara solo se usa cuando la activas. Iris no graba ni recibe video continuo: solo verá la foto que captures explícitamente.',
+    cameraDenied: 'No pude acceder a la cámara. Revisa el permiso del navegador o adjunta una imagen.',
+    cameraCaptured: 'Foto capturada y adjunta. Escribe algo si quieres y pulsa enviar para que Iris la aprecie.',
     memoryTitle: 'Lo que Iris recuerda de ti',
     memoryPrivacy:
       'Su memoria es privada y local: se guarda solo en este equipo, nunca se sube a GitHub, y puedes borrarla cuando quieras. Iris no guarda claves ni datos sensibles.',
@@ -246,6 +260,17 @@ const COPY = {
     fileTooLarge: (name: string, maxMb: number) =>
       `"${name}" is too large (max ${maxMb} MB). Large videos will need a second phase with chunked uploads.`,
     interruptHint: 'You can interrupt her by speaking or typing again.',
+    continuousStart: 'Turn on continuous listening',
+    continuousStop: 'Turn off continuous listening',
+    continuousOn: 'Continuous listening is on: Iris is listening to you. Speak and she will reply when she detects your silence; if you speak while she replies, she will stop to listen.',
+    continuousOff: 'Continuous listening is off. Turn it on only if you want to talk without tapping the microphone each time; you can turn it off anytime.',
+    continuousUnsupported: 'Continuous listening needs speech recognition and microphone access in this browser. You can keep typing or use tap-to-talk if available.',
+    cameraStart: 'Turn on camera',
+    cameraStop: 'Turn off camera',
+    cameraCapture: 'Capture a photo for Iris',
+    cameraHint: 'The camera is only used when you turn it on. Iris does not record or receive continuous video: she will only see the photo you explicitly capture.',
+    cameraDenied: 'I could not access the camera. Check the browser permission or attach an image.',
+    cameraCaptured: 'Photo captured and attached. Add a note if you like and press send so Iris can appreciate it.',
     memoryTitle: 'What Iris remembers about you',
     memoryPrivacy:
       'Her memory is private and local: it stays on this device, is never uploaded to GitHub, and you can erase it anytime. Iris does not store secrets or sensitive data.',
@@ -337,6 +362,9 @@ export function IrisVoiceSection() {
   const [memories, setMemories] = useState<IrisMemory[]>([]);
   const [memoryInput, setMemoryInput] = useState('');
   const [memoryNotice, setMemoryNotice] = useState<string | null>(null);
+  const [continuousListening, setContinuousListening] = useState(false);
+  const [cameraOn, setCameraOn] = useState(false);
+  const [presenceNotice, setPresenceNotice] = useState<string | null>(null);
 
   const copy = COPY[lang];
   const engine = engines.find((e) => e.key === engineKey) ?? engines[0];
@@ -354,6 +382,24 @@ export function IrisVoiceSection() {
   const attachmentsRef = useRef<PendingAttachment[]>([]);
   const streamingReplyRef = useRef('');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const continuousRef = useRef(false);
+  const micStreamRef = useRef<MediaStream | null>(null);
+  const analyserRef = useRef<AnalyserNode | null>(null);
+  const micSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
+  const vadTimerRef = useRef<number | null>(null);
+  const noiseFloorRef = useRef(0.008);
+  const voiceCandidateSinceRef = useRef<number | null>(null);
+  const voiceActiveRef = useRef(false);
+  const lastVoiceAtRef = useRef(0);
+  const speakingSinceRef = useRef(0);
+  const continuousFinalRef = useRef('');
+  const continuousInterimRef = useRef('');
+  const recognitionRestartRef = useRef<number | null>(null);
+  const intentionalRecognitionStopRef = useRef(false);
+  const cameraStreamRef = useRef<MediaStream | null>(null);
+  const cameraVideoRef = useRef<HTMLVideoElement | null>(null);
+  const langRef = useRef<Lang>('es');
+  const sendMessageRef = useRef<(text: string) => Promise<void>>(async () => {});
 
   useEffect(() => {
     attachmentsRef.current = pendingAttachments;
@@ -362,6 +408,10 @@ export function IrisVoiceSection() {
   useEffect(() => {
     streamingReplyRef.current = streamingReply;
   }, [streamingReply]);
+
+  useEffect(() => {
+    langRef.current = lang;
+  }, [lang]);
 
   const setStatusBoth = useCallback((next: VoiceStatus) => {
     statusRef.current = next;
@@ -486,6 +536,8 @@ export function IrisVoiceSection() {
       activeSourcesRef.current.size === 0 &&
       statusRef.current === 'speaking'
     ) {
+      continuousFinalRef.current = '';
+      continuousInterimRef.current = '';
       setStatusBoth('idle');
     }
   }, [setStatusBoth]);
@@ -499,6 +551,7 @@ export function IrisVoiceSection() {
       source.connect(ctx.destination);
       const startAt = Math.max(ctx.currentTime + 0.02, nextStartTimeRef.current);
       nextStartTimeRef.current = startAt + buffer.duration;
+      if (statusRef.current !== 'speaking') speakingSinceRef.current = performance.now();
       activeSourcesRef.current.add(source);
       source.onended = () => {
         activeSourcesRef.current.delete(source);
@@ -548,12 +601,14 @@ export function IrisVoiceSection() {
     [ensureAudioContext, scheduleBuffer],
   );
 
-  const stopAll = useCallback(() => {
+  const stopAll = useCallback((options?: { keepRecognition?: boolean }) => {
     generationRef.current += 1;
     abortRef.current?.abort();
     abortRef.current = null;
-    recognitionRef.current?.abort();
-    recognitionRef.current = null;
+    if (!options?.keepRecognition) {
+      recognitionRef.current?.abort();
+      recognitionRef.current = null;
+    }
     for (const source of activeSourcesRef.current) {
       try {
         source.onended = null;
@@ -580,11 +635,9 @@ export function IrisVoiceSection() {
     setStatusBoth('idle');
   }, [setStatusBoth]);
 
-  // Stop everything when the section unmounts.
-  useEffect(() => stopAll, [stopAll]);
 
   const addFiles = useCallback(
-    (files: FileList | null) => {
+    (files: FileList | File[] | null) => {
       if (!files || files.length === 0) return;
       const incoming = Array.from(files);
       if (attachmentsRef.current.length + incoming.length > MAX_ATTACHMENTS) {
@@ -838,7 +891,335 @@ export function IrisVoiceSection() {
     ],
   );
 
+
+  useEffect(() => {
+    sendMessageRef.current = sendMessage;
+  }, [sendMessage]);
+
+  // ---- Continuous listening (opt-in): VAD + speech recognition + barge-in ----
+  const stopContinuousListening = useCallback(() => {
+    continuousRef.current = false;
+    setContinuousListening(false);
+    if (vadTimerRef.current !== null) window.clearInterval(vadTimerRef.current);
+    vadTimerRef.current = null;
+    if (recognitionRestartRef.current !== null) {
+      window.clearTimeout(recognitionRestartRef.current);
+      recognitionRestartRef.current = null;
+    }
+    intentionalRecognitionStopRef.current = true;
+    recognitionRef.current?.abort();
+    recognitionRef.current = null;
+    micSourceRef.current?.disconnect();
+    micSourceRef.current = null;
+    analyserRef.current?.disconnect();
+    analyserRef.current = null;
+    micStreamRef.current?.getTracks().forEach((track) => track.stop());
+    micStreamRef.current = null;
+    voiceActiveRef.current = false;
+    voiceCandidateSinceRef.current = null;
+    continuousFinalRef.current = '';
+    continuousInterimRef.current = '';
+    setInterim('');
+    if (statusRef.current === 'listening') setStatusBoth('idle');
+  }, [setStatusBoth]);
+
+  const startContinuousRecognition = useCallback(() => {
+    if (!continuousRef.current || recognitionRef.current) return;
+    const Ctor = getSpeechRecognitionCtor();
+    if (!Ctor) return;
+    const recognition = new Ctor();
+    recognition.lang = langRef.current === 'es' ? 'es-MX' : 'en-US';
+    recognition.interimResults = true;
+    recognition.continuous = true;
+    recognition.maxAlternatives = 1;
+    recognition.onresult = (event) => {
+      let interimText = '';
+      const busyAtResult =
+        statusRef.current === 'thinking' || statusRef.current === 'speaking';
+      for (let i = event.resultIndex; i < event.results.length; i += 1) {
+        const result = event.results[i];
+        if (result.isFinal) {
+          // Discard final segments heard while Iris talks and the user has
+          // not been confirmed by the VAD: they are usually her own echo.
+          if (!busyAtResult || voiceActiveRef.current) {
+            continuousFinalRef.current += `${result[0].transcript} `;
+          }
+        } else interimText += result[0].transcript;
+      }
+      continuousInterimRef.current = interimText;
+      const busyNow = statusRef.current === 'thinking' || statusRef.current === 'speaking';
+      // While Iris speaks, do not show (possibly her own echo) until the VAD
+      // has confirmed the user is really talking over her.
+      if (!busyNow || voiceActiveRef.current) {
+        setInterim(`${continuousFinalRef.current}${interimText}`.trim());
+      }
+    };
+    recognition.onerror = (event) => {
+      if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
+        setErrorMessage(COPY[langRef.current].micDenied);
+        setStatusBoth('error');
+        stopContinuousListening();
+      }
+      // 'no-speech' / 'aborted' / network hiccups: onend restarts us.
+    };
+    recognition.onend = () => {
+      if (recognitionRef.current === recognition) recognitionRef.current = null;
+      if (continuousRef.current && !intentionalRecognitionStopRef.current) {
+        recognitionRestartRef.current = window.setTimeout(() => {
+          recognitionRestartRef.current = null;
+          startContinuousRecognition();
+        }, 300);
+      }
+      intentionalRecognitionStopRef.current = false;
+    };
+    recognitionRef.current = recognition;
+    try {
+      recognition.start();
+    } catch {
+      recognitionRef.current = null;
+      if (continuousRef.current) {
+        recognitionRestartRef.current = window.setTimeout(() => {
+          recognitionRestartRef.current = null;
+          startContinuousRecognition();
+        }, 600);
+      }
+    }
+  }, [setStatusBoth, stopContinuousListening]);
+
+  const finalizeContinuousTurn = useCallback(() => {
+    const text = `${continuousFinalRef.current}${continuousInterimRef.current}`.trim();
+    continuousFinalRef.current = '';
+    continuousInterimRef.current = '';
+    voiceActiveRef.current = false;
+    voiceCandidateSinceRef.current = null;
+    setInterim('');
+    // Restart recognition with a clean buffer for the next turn; it keeps
+    // running while Iris thinks/speaks so voice barge-in can interrupt her.
+    intentionalRecognitionStopRef.current = true;
+    recognitionRef.current?.stop();
+    recognitionRef.current = null;
+    if (text) void sendMessageRef.current(text);
+    if (continuousRef.current) {
+      recognitionRestartRef.current = window.setTimeout(() => {
+        recognitionRestartRef.current = null;
+        startContinuousRecognition();
+      }, 350);
+    }
+  }, [startContinuousRecognition]);
+
+  const startContinuousListening = useCallback(async () => {
+    if (!micSupported || !navigator.mediaDevices?.getUserMedia) {
+      setErrorMessage(copy.continuousUnsupported);
+      setStatusBoth('error');
+      return;
+    }
+    // Stop any tap-to-talk recognition first; continuous mode replaces it.
+    recognitionRef.current?.abort();
+    recognitionRef.current = null;
+    ensureAudioContext();
+    let stream: MediaStream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
+    } catch {
+      setErrorMessage(copy.micDenied);
+      setStatusBoth('error');
+      return;
+    }
+    const ctx = ensureAudioContext();
+    if (!ctx) {
+      stream.getTracks().forEach((track) => track.stop());
+      setErrorMessage(copy.continuousUnsupported);
+      setStatusBoth('error');
+      return;
+    }
+    micStreamRef.current = stream;
+    const source = ctx.createMediaStreamSource(stream);
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 2048;
+    source.connect(analyser);
+    micSourceRef.current = source;
+    analyserRef.current = analyser;
+    noiseFloorRef.current = 0.008;
+    voiceActiveRef.current = false;
+    voiceCandidateSinceRef.current = null;
+    continuousFinalRef.current = '';
+    continuousInterimRef.current = '';
+    continuousRef.current = true;
+    setContinuousListening(true);
+    setErrorMessage(null);
+    if (statusRef.current === 'error' || statusRef.current === 'listening') {
+      setStatusBoth('idle');
+    }
+    startContinuousRecognition();
+
+    const samples = new Float32Array(analyser.fftSize);
+    let voiceStartedAt = 0;
+    vadTimerRef.current = window.setInterval(() => {
+      const node = analyserRef.current;
+      if (!node || !continuousRef.current) return;
+      node.getFloatTimeDomainData(samples);
+      let sum = 0;
+      for (let i = 0; i < samples.length; i += 1) sum += samples[i] * samples[i];
+      const rms = Math.sqrt(sum / samples.length);
+      const now = performance.now();
+      const busyNow = statusRef.current === 'thinking' || statusRef.current === 'speaking';
+      const inGrace =
+        statusRef.current === 'speaking' && now - speakingSinceRef.current < 700;
+      // Higher bar while Iris talks, so her own voice (echo) rarely triggers
+      // a false barge-in; echo cancellation helps, but is not perfect.
+      const threshold = busyNow
+        ? Math.max(0.055, noiseFloorRef.current * 6)
+        : Math.max(0.018, noiseFloorRef.current * 3.2);
+
+      if (rms > threshold && !inGrace) {
+        if (voiceCandidateSinceRef.current === null) {
+          voiceCandidateSinceRef.current = now;
+        }
+        lastVoiceAtRef.current = now;
+        const confirmMs = busyNow ? 350 : 220;
+        if (!voiceActiveRef.current && now - voiceCandidateSinceRef.current >= confirmMs) {
+          voiceActiveRef.current = true;
+          voiceStartedAt = now;
+          if (busyNow) {
+            // Voice barge-in: drop anything transcribed so far (likely echo),
+            // stop Iris, and listen to the new turn.
+            continuousFinalRef.current = '';
+            continuousInterimRef.current = '';
+            setInterim('');
+            stopAll({ keepRecognition: true });
+          }
+        }
+      } else {
+        if (rms < threshold * 0.7) voiceCandidateSinceRef.current = null;
+        if (!voiceActiveRef.current) {
+          noiseFloorRef.current = Math.min(
+            0.03,
+            Math.max(0.003, noiseFloorRef.current * 0.96 + rms * 0.04),
+          );
+        }
+      }
+
+      if (voiceActiveRef.current) {
+        const silentFor = now - lastVoiceAtRef.current;
+        const speakingFor = now - voiceStartedAt;
+        if (silentFor >= 1200 || speakingFor >= 30000) {
+          finalizeContinuousTurn();
+        }
+      }
+    }, 50);
+  }, [
+    copy.continuousUnsupported,
+    copy.micDenied,
+    ensureAudioContext,
+    finalizeContinuousTurn,
+    micSupported,
+    setStatusBoth,
+    startContinuousRecognition,
+    stopAll,
+  ]);
+
+  useEffect(() => {
+    if (!continuousRef.current) return;
+    intentionalRecognitionStopRef.current = true;
+    recognitionRef.current?.stop();
+    recognitionRef.current = null;
+    recognitionRestartRef.current = window.setTimeout(() => {
+      recognitionRestartRef.current = null;
+      startContinuousRecognition();
+    }, 350);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lang]);
+
+  const toggleContinuousListening = useCallback(() => {
+    if (continuousRef.current) stopContinuousListening();
+    else void startContinuousListening();
+  }, [startContinuousListening, stopContinuousListening]);
+
+  // ---- Live camera: preview + explicit still capture only ----
+  const stopCamera = useCallback(() => {
+    cameraStreamRef.current?.getTracks().forEach((track) => track.stop());
+    cameraStreamRef.current = null;
+    if (cameraVideoRef.current) cameraVideoRef.current.srcObject = null;
+    setCameraOn(false);
+  }, []);
+
+  const startCamera = useCallback(async () => {
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setErrorMessage(copy.cameraDenied);
+      setStatusBoth('error');
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } },
+        audio: false,
+      });
+      cameraStreamRef.current = stream;
+      setCameraOn(true);
+      setErrorMessage(null);
+      if (statusRef.current === 'error') setStatusBoth('idle');
+    } catch {
+      setErrorMessage(copy.cameraDenied);
+      setStatusBoth('error');
+    }
+  }, [copy.cameraDenied, setStatusBoth]);
+
+  useEffect(() => {
+    if (cameraOn && cameraVideoRef.current && cameraStreamRef.current) {
+      cameraVideoRef.current.srcObject = cameraStreamRef.current;
+    }
+  }, [cameraOn]);
+
+  const capturePhoto = useCallback(() => {
+    const video = cameraVideoRef.current;
+    if (!video || video.videoWidth === 0) return;
+    if (attachmentsRef.current.length >= MAX_ATTACHMENTS) {
+      setErrorMessage(copy.tooManyFiles);
+      setStatusBoth('error');
+      return;
+    }
+    const scale = Math.min(1, 1280 / video.videoWidth);
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.round(video.videoWidth * scale);
+    canvas.height = Math.round(video.videoHeight * scale);
+    const ctx2d = canvas.getContext('2d');
+    if (!ctx2d) return;
+    ctx2d.drawImage(video, 0, 0, canvas.width, canvas.height);
+    canvas.toBlob(
+      (blob) => {
+        if (!blob) return;
+        const file = new File([blob], `iris-camera-${Date.now()}.jpg`, {
+          type: 'image/jpeg',
+        });
+        addFiles([file]);
+        setPresenceNotice(copy.cameraCaptured);
+      },
+      'image/jpeg',
+      0.85,
+    );
+  }, [addFiles, copy.cameraCaptured, copy.tooManyFiles, setStatusBoth]);
+
+  // Release microphone, camera and audio when the section unmounts.
+  useEffect(
+    () => () => {
+      stopContinuousListening();
+      stopCamera();
+      stopAll();
+    },
+    [stopAll, stopCamera, stopContinuousListening],
+  );
+
   const toggleMic = useCallback(() => {
+    if (continuousRef.current) {
+      stopContinuousListening();
+      return;
+    }
     if (statusRef.current === 'listening') {
       recognitionRef.current?.stop();
       return;
@@ -894,7 +1275,7 @@ export function IrisVoiceSection() {
       setErrorMessage(copy.micDenied);
       setStatusBoth('error');
     }
-  }, [copy.micDenied, copy.micUnsupported, ensureAudioContext, lang, sendMessage, setStatusBoth, stopAll]);
+  }, [copy.micDenied, copy.micUnsupported, ensureAudioContext, lang, sendMessage, setStatusBoth, stopAll, stopContinuousListening]);
 
   const busy = status === 'thinking' || status === 'speaking';
   const orbGradient =
@@ -931,7 +1312,7 @@ export function IrisVoiceSection() {
           <p className="mt-4 max-w-md text-base leading-relaxed text-white/65">{copy.subtitle}</p>
 
           <div className="relative mt-10 flex h-44 w-44 items-center justify-center" aria-hidden="true">
-            {(status === 'listening' || status === 'speaking') && (
+            {(status === 'listening' || status === 'speaking' || continuousListening) && (
               <>
                 <span className="absolute inset-0 animate-ping rounded-full bg-fuchsia-500/20 motion-reduce:animate-none" />
                 <span className="absolute inset-4 animate-pulse rounded-full bg-orange-400/15 motion-reduce:animate-none" />
@@ -960,7 +1341,9 @@ export function IrisVoiceSection() {
           </div>
 
           <p aria-live="polite" className="mt-6 text-sm font-medium text-white/80">
-            {copy.status[status]}
+            {continuousListening && status === 'idle'
+              ? copy.continuousOn
+              : copy.status[status]}
             {mood && status !== 'error' ? <span className="text-white/45"> · {mood}</span> : null}
           </p>
           {lastEngineLabel && (
@@ -1192,6 +1575,81 @@ export function IrisVoiceSection() {
             </p>
           )}
 
+
+          {/* Live presence: continuous listening + camera (both opt-in) */}
+          <div className="mt-4 rounded-2xl border border-white/10 bg-white/[0.04] p-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={toggleContinuousListening}
+                aria-pressed={continuousListening}
+                aria-label={continuousListening ? copy.continuousStop : copy.continuousStart}
+                className={`inline-flex min-h-11 items-center gap-2 rounded-full border px-4 py-2 text-sm transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-fuchsia-400/70 ${
+                  continuousListening
+                    ? 'border-fuchsia-400/60 bg-fuchsia-500/25 text-white'
+                    : 'border-white/15 bg-white/5 text-white/85 hover:border-white/40 hover:text-white'
+                }`}
+              >
+                <span
+                  aria-hidden="true"
+                  className={`h-2.5 w-2.5 rounded-full ${
+                    continuousListening ? 'animate-pulse bg-red-400 motion-reduce:animate-none' : 'bg-white/35'
+                  }`}
+                />
+                <Ear className="h-4 w-4" aria-hidden="true" />
+                {continuousListening ? copy.continuousStop : copy.continuousStart}
+              </button>
+              <button
+                type="button"
+                onClick={() => (cameraOn ? stopCamera() : void startCamera())}
+                aria-pressed={cameraOn}
+                aria-label={cameraOn ? copy.cameraStop : copy.cameraStart}
+                className={`inline-flex min-h-11 items-center gap-2 rounded-full border px-4 py-2 text-sm transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-fuchsia-400/70 ${
+                  cameraOn
+                    ? 'border-fuchsia-400/60 bg-fuchsia-500/25 text-white'
+                    : 'border-white/15 bg-white/5 text-white/85 hover:border-white/40 hover:text-white'
+                }`}
+              >
+                {cameraOn ? (
+                  <CameraOff className="h-4 w-4" aria-hidden="true" />
+                ) : (
+                  <Camera className="h-4 w-4" aria-hidden="true" />
+                )}
+                {cameraOn ? copy.cameraStop : copy.cameraStart}
+              </button>
+            </div>
+            <p aria-live="polite" className="mt-2 text-xs leading-relaxed text-white/50">
+              {continuousListening ? copy.continuousOn : copy.continuousOff}
+            </p>
+            <p className="mt-1 text-xs leading-relaxed text-white/40">{copy.cameraHint}</p>
+            {presenceNotice && (
+              <p aria-live="polite" className="mt-2 rounded-xl border border-fuchsia-400/25 bg-fuchsia-500/10 px-3 py-2 text-xs leading-relaxed text-fuchsia-100">
+                {presenceNotice}
+              </p>
+            )}
+            {cameraOn && (
+              <div className="mt-3">
+                <video
+                  ref={cameraVideoRef}
+                  autoPlay
+                  muted
+                  playsInline
+                  aria-label={copy.cameraStart}
+                  className="aspect-video w-full rounded-2xl border border-white/12 bg-black object-cover"
+                />
+                <button
+                  type="button"
+                  onClick={capturePhoto}
+                  className="mt-2 inline-flex min-h-11 items-center gap-2 rounded-full px-4 py-2 text-sm font-medium text-white transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-fuchsia-400/70"
+                  style={{ background: 'linear-gradient(137deg, #FF3D77 0%, #FF9D3C 100%)' }}
+                >
+                  <Camera className="h-4 w-4" aria-hidden="true" />
+                  {copy.cameraCapture}
+                </button>
+              </div>
+            )}
+          </div>
+
           {/* Attachments: image / video / document vision */}
           <div className="mt-4">
             <input
@@ -1323,7 +1781,7 @@ export function IrisVoiceSection() {
             {(busy || status === 'listening') && (
               <button
                 type="button"
-                onClick={stopAll}
+                onClick={() => stopAll()}
                 aria-label={copy.stop}
                 className="flex h-12 w-11 shrink-0 items-center justify-center rounded-full bg-red-500/90 text-white transition hover:bg-red-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-300/80 sm:w-12"
               >
