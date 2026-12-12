@@ -53,7 +53,7 @@ interface ChatMessage {
 interface IrisMemory {
   id: string;
   text: string;
-  source: 'manual' | 'explicit' | 'auto';
+  source: 'manual' | 'explicit' | 'auto' | 'smart';
   createdAt: string;
 }
 
@@ -72,12 +72,12 @@ const ATTACHMENT_RULES: Record<string, { kind: AttachmentKind; maxBytes: number 
   'image/jpeg': { kind: 'image', maxBytes: 4 * 1024 * 1024 },
   'image/webp': { kind: 'image', maxBytes: 4 * 1024 * 1024 },
   'image/gif': { kind: 'image', maxBytes: 4 * 1024 * 1024 },
-  'video/mp4': { kind: 'video', maxBytes: 10 * 1024 * 1024 },
-  'video/webm': { kind: 'video', maxBytes: 10 * 1024 * 1024 },
-  'video/quicktime': { kind: 'video', maxBytes: 10 * 1024 * 1024 },
-  'application/pdf': { kind: 'document', maxBytes: 8 * 1024 * 1024 },
-  'text/plain': { kind: 'document', maxBytes: 512 * 1024 },
-  'text/markdown': { kind: 'document', maxBytes: 512 * 1024 },
+  'video/mp4': { kind: 'video', maxBytes: 14 * 1024 * 1024 },
+  'video/webm': { kind: 'video', maxBytes: 14 * 1024 * 1024 },
+  'video/quicktime': { kind: 'video', maxBytes: 14 * 1024 * 1024 },
+  'application/pdf': { kind: 'document', maxBytes: 12 * 1024 * 1024 },
+  'text/plain': { kind: 'document', maxBytes: 2 * 1024 * 1024 },
+  'text/markdown': { kind: 'document', maxBytes: 2 * 1024 * 1024 },
 };
 const MAX_ATTACHMENTS = 3;
 
@@ -108,6 +108,7 @@ type StreamEvent =
   | { type: 'pcm'; sampleRate?: number; engine?: string; dataBase64?: string }
   | { type: 'audio'; engine?: string; mime?: string; dataBase64?: string }
   | { type: 'memory'; saved?: string[]; rejectedSensitive?: boolean }
+  | { type: 'memory-pending' }
   | { type: 'done' }
   | { type: 'error'; status?: number; error?: string };
 
@@ -199,14 +200,14 @@ const COPY = {
     emptyHint: 'Tu conversación con Iris aparecerá aquí.',
     chars: 'caracteres',
     attach: 'Adjuntar imagen, documento o video',
-    attachHint: 'Imagen hasta 4 MB · video hasta 10 MB · PDF hasta 8 MB · texto .txt/.md',
+    attachHint: 'Imagen hasta 4 MB · video hasta 14 MB · PDF hasta 12 MB · texto .txt/.md hasta 2 MB (Iris lee un extracto amplio si es muy largo)',
     removeAttachment: 'Quitar adjunto',
     attachmentOnly: 'Mira lo que te compartí y dime tu apreciación.',
     attached: 'Adjunto',
     tooManyFiles: 'Puedes adjuntar hasta 3 archivos a la vez.',
     unsupportedFile: 'Ese tipo de archivo no está soportado. Usa imagen, video, PDF, .txt o .md.',
     fileTooLarge: (name: string, maxMb: number) =>
-      `"${name}" es demasiado grande (máximo ${maxMb} MB). Para videos grandes hará falta una segunda fase con subida por partes.`,
+      `"${name}" es demasiado grande (máximo ${maxMb} MB). Para videos más grandes hará falta subida por partes con la Files API, una fase siguiente.`,
     interruptHint: 'Puedes interrumpirla hablando o escribiendo de nuevo.',
     continuousStart: 'Activar escucha continua',
     continuousStop: 'Desactivar escucha continua',
@@ -229,10 +230,11 @@ const COPY = {
     memoryDeleteAll: 'Borrar toda la memoria',
     memoryDeleteAllConfirm: '¿Borrar todos los recuerdos de Iris? No se puede deshacer.',
     memorySaved: (text: string) => `Guardé en mi memoria: ${text}`,
+    memoryPending: 'Iris está recordando…',
     memoryRejected:
       'Eso no lo guardé: Iris no almacena claves ni datos sensibles.',
     memoryError: 'No pude acceder a la memoria de Iris. Verifica que el servidor esté corriendo.',
-    memorySource: { manual: 'manual', explicit: 'le pediste recordarlo', auto: 'aprendido' } as Record<IrisMemory['source'], string>,
+    memorySource: { manual: 'manual', explicit: 'le pediste recordarlo', auto: 'aprendido', smart: 'aprendido con calma' } as Record<IrisMemory['source'], string>,
   },
   en: {
     eyebrow: 'Iris · Your voice and vision companion',
@@ -265,14 +267,14 @@ const COPY = {
     emptyHint: 'Your conversation with Iris will appear here.',
     chars: 'characters',
     attach: 'Attach an image, document or video',
-    attachHint: 'Image up to 4 MB · video up to 10 MB · PDF up to 8 MB · .txt/.md text',
+    attachHint: 'Image up to 4 MB · video up to 14 MB · PDF up to 12 MB · .txt/.md text up to 2 MB (Iris reads a wide excerpt if it is very long)',
     removeAttachment: 'Remove attachment',
     attachmentOnly: 'Look at what I shared and tell me what you think.',
     attached: 'Attachment',
     tooManyFiles: 'You can attach up to 3 files at a time.',
     unsupportedFile: 'That file type is not supported. Use an image, video, PDF, .txt or .md.',
     fileTooLarge: (name: string, maxMb: number) =>
-      `"${name}" is too large (max ${maxMb} MB). Large videos will need a second phase with chunked uploads.`,
+      `"${name}" is too large (max ${maxMb} MB). Larger videos will need chunked Files API uploads, a later phase.`,
     interruptHint: 'You can interrupt her by speaking or typing again.',
     continuousStart: 'Turn on continuous listening',
     continuousStop: 'Turn off continuous listening',
@@ -295,9 +297,10 @@ const COPY = {
     memoryDeleteAll: 'Erase all memory',
     memoryDeleteAllConfirm: 'Erase all of Iris’s memories? This cannot be undone.',
     memorySaved: (text: string) => `Saved to my memory: ${text}`,
+    memoryPending: 'Iris is remembering…',
     memoryRejected: 'I did not save that: Iris does not store secrets or sensitive data.',
     memoryError: 'I could not reach Iris’s memory. Make sure the server is running.',
-    memorySource: { manual: 'manual', explicit: 'you asked her to remember', auto: 'learned' } as Record<IrisMemory['source'], string>,
+    memorySource: { manual: 'manual', explicit: 'you asked her to remember', auto: 'learned', smart: 'learned gently' } as Record<IrisMemory['source'], string>,
   },
 } as const;
 
@@ -412,6 +415,7 @@ export function IrisVoiceSection() {
   const cameraStreamRef = useRef<MediaStream | null>(null);
   const cameraVideoRef = useRef<HTMLVideoElement | null>(null);
   const langRef = useRef<Lang>('es');
+  const memoriesRef = useRef<IrisMemory[]>([]);
   const sendMessageRef = useRef<(text: string) => Promise<void>>(async () => {});
 
   useEffect(() => {
@@ -455,14 +459,18 @@ export function IrisVoiceSection() {
     };
   }, []);
 
-  const loadMemories = useCallback(async () => {
+  const loadMemories = useCallback(async (): Promise<IrisMemory[]> => {
     try {
       const res = await fetch('/api/iris/memory');
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = (await res.json()) as { memories?: IrisMemory[] };
-      setMemories(Array.isArray(data.memories) ? data.memories : []);
+      const list = Array.isArray(data.memories) ? data.memories : [];
+      memoriesRef.current = list;
+      setMemories(list);
+      return list;
     } catch {
       // Memory panel simply stays empty if the server is unreachable.
+      return memoriesRef.current;
     }
   }, []);
 
@@ -481,6 +489,7 @@ export function IrisVoiceSection() {
       });
       const data = (await res.json()) as { memories?: IrisMemory[]; error?: string };
       if (!res.ok) throw new Error(data.error ?? `HTTP ${res.status}`);
+      memoriesRef.current = data.memories ?? [];
       setMemories(data.memories ?? []);
       setMemoryInput('');
       setMemoryNotice(COPY[lang].memorySaved(text));
@@ -496,6 +505,7 @@ export function IrisVoiceSection() {
       });
       const data = (await res.json()) as { memories?: IrisMemory[] };
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      memoriesRef.current = data.memories ?? [];
       setMemories(data.memories ?? []);
     } catch {
       setMemoryNotice(COPY[lang].memoryError);
@@ -507,6 +517,7 @@ export function IrisVoiceSection() {
     try {
       const res = await fetch('/api/iris/memory', { method: 'DELETE' });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      memoriesRef.current = [];
       setMemories([]);
       setMemoryNotice(null);
     } catch {
@@ -747,8 +758,14 @@ export function IrisVoiceSection() {
               attachment.mimeType === 'text/plain' ||
               attachment.mimeType === 'text/markdown'
             ) {
-              const text = (await attachment.file.text()).slice(0, 12000);
-              return { ...base, text };
+              const fullText = await attachment.file.text();
+              // Send up to 200k chars; the server excerpts transparently
+              // and tells Iris when she did not receive the whole document.
+              return {
+                ...base,
+                text: fullText.slice(0, 200000),
+                originalTextChars: fullText.length,
+              };
             }
             return { ...base, dataBase64: await fileToBase64(attachment.file) };
           }),
@@ -817,6 +834,30 @@ export function IrisVoiceSection() {
                 setMemoryNotice(COPY[lang].memoryRejected);
               }
               break;
+            case 'memory-pending': {
+              // Smart memory runs after the reply; show a discreet note and
+              // refresh the panel a couple of times without interrupting.
+              setMemoryNotice(COPY[lang].memoryPending);
+              const knownIds = new Set(memoriesRef.current.map((m) => m.id));
+              const poll = async (attempt: number) => {
+                if (generation !== generationRef.current) return;
+                const list = await loadMemories();
+                const fresh = list.filter((m) => !knownIds.has(m.id) && m.source === 'smart');
+                if (fresh.length > 0) {
+                  setMemoryNotice(
+                    fresh.map((m) => COPY[lang].memorySaved(m.text)).join(' '),
+                  );
+                } else if (attempt < 2) {
+                  window.setTimeout(() => void poll(attempt + 1), 5000);
+                } else {
+                  setMemoryNotice((prev) =>
+                    prev === COPY[lang].memoryPending ? null : prev,
+                  );
+                }
+              };
+              window.setTimeout(() => void poll(0), 4000);
+              break;
+            }
             case 'error':
               sawError = true;
               setErrorMessage(friendlyError(event.status, event.error ?? '', lang));

@@ -15,11 +15,14 @@ import {
   isGeminiKeyConfigured,
   isLoopbackIp,
   isSensitiveMemory,
+  isSmartMemoryEnabled,
   normalizeForCompare,
   parseAttachments,
   parseEnvInt,
   parseIrisSoulPrompt,
   sanitizeText,
+  shouldRunSmartMemory,
+  validateSmartMemoryProposals,
   summarizeMetrics,
   toPublicError,
   type IrisLang,
@@ -64,6 +67,17 @@ const EXTERNAL_TIMEOUT_MS = parseEnvInt(process.env.IRIS_EXTERNAL_TIMEOUT_MS, 30
 const TRUST_PROXY = process.env.IRIS_TRUST_PROXY === "1";
 const ALLOW_REMOTE_MEMORY = process.env.IRIS_ALLOW_REMOTE_MEMORY === "1";
 const METRICS_ENABLED = process.env.IRIS_METRICS_ENABLED !== "0";
+// Smart memory: optional model-proposed memories after a turn. On by
+// default when a Gemini key exists; IRIS_SMART_MEMORY=0 disables it and
+// the conservative extraction keeps working exactly as before.
+const SMART_MEMORY_ENABLED = isSmartMemoryEnabled(process.env.IRIS_SMART_MEMORY);
+const SMART_MEMORY_MIN_CHARS = parseEnvInt(process.env.IRIS_SMART_MEMORY_MIN_CHARS, 24, 1, 400);
+const SMART_MEMORY_TIMEOUT_MS = parseEnvInt(
+  process.env.IRIS_SMART_MEMORY_TIMEOUT_MS,
+  8_000,
+  1_000,
+  30_000
+);
 const METRICS_FILE =
   process.env.IRIS_METRICS_FILE || path.join(APP_ROOT, "data", "iris-metrics.jsonl");
 
@@ -650,7 +664,7 @@ function readMemories(): IrisMemory[] {
       .map((item) => ({
         id: item.id,
         text: sanitizeText(item.text, MEMORY_MAX_CHARS),
-        source: (["manual", "explicit", "auto"].includes(item.source)
+        source: (["manual", "explicit", "auto", "smart"].includes(item.source)
           ? item.source
           : "manual") as MemorySource,
         createdAt: item.createdAt,
@@ -719,6 +733,67 @@ function extractMemoriesFromMessage(prompt: string): {
     else if (!result.ok && result.error.includes("sensitive")) rejectedSensitive = true;
   }
   return { saved, rejectedSensitive };
+}
+
+// Smart memory: after a turn, a light model call proposes durable facts
+// from the person's own words. It runs fire-and-forget after the spoken
+// reply is on its way, so it never delays the conversation; proposals are
+// re-validated on the server (sensitive guard, dedupe, limits) and only
+// concise memories are stored — never transcripts, never attachment
+// content. One extraction at a time; extra turns simply skip it (cost cap).
+let smartMemoryInFlight = false;
+
+function smartMemoryWillRun(prompt: string): boolean {
+  return (
+    SMART_MEMORY_ENABLED &&
+    !smartMemoryInFlight &&
+    isGeminiKeyConfigured(process.env.GEMINI_API_KEY) &&
+    shouldRunSmartMemory(prompt, SMART_MEMORY_MIN_CHARS)
+  );
+}
+
+function scheduleSmartMemoryExtraction(prompt: string, lang: "es" | "en"): boolean {
+  if (!smartMemoryWillRun(prompt)) return false;
+  smartMemoryInFlight = true;
+  void (async () => {
+    try {
+      const existing = readMemories().map((m) => m.text);
+      const ai = getAiClient();
+      const response = await ai.models.generateContent({
+        model: "gemini-3.1-flash-lite",
+        contents:
+          lang === "es"
+            ? `Mensaje de la persona: "${prompt}"\nRecuerdos que Iris ya tiene (no repetir): ${existing.join(" | ") || "ninguno"}`
+            : `Person's message: "${prompt}"\nMemories Iris already has (do not repeat): ${existing.join(" | ") || "none"}`,
+        config: {
+          systemInstruction:
+            lang === "es"
+              ? "Extrae como máximo 2 hechos durables sobre la persona, solo de lo que ella misma afirmó (identidad, gustos, preferencias, proyectos, rutinas, personas importantes). Nada efímero, nada de preguntas, nada que la persona no haya dicho, y jamás secretos ni datos sensibles (claves, dinero, identidad, salud, contactos). Cada recuerdo: una frase concisa en tercera persona, ej. «Le gusta el café sin azúcar.» Si no hay nada durable, devuelve una lista vacía."
+              : "Extract at most 2 durable facts about the person, only from what they themselves stated (identity, likes, preferences, projects, routines, important people). Nothing ephemeral, no questions, nothing they did not say, and never secrets or sensitive data (keys, money, identity, health, contacts). Each memory: one concise third-person sentence. If nothing is durable, return an empty list.",
+          thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+          responseMimeType: "application/json",
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              memories: { type: Type.ARRAY, items: { type: Type.STRING } },
+            },
+            required: ["memories"],
+          },
+          abortSignal: AbortSignal.timeout(SMART_MEMORY_TIMEOUT_MS),
+        },
+      });
+      const validation = validateSmartMemoryProposals(response.text ?? "", existing);
+      for (const candidate of validation.candidates) {
+        addMemory(candidate.text, "smart");
+      }
+    } catch {
+      // Smart memory is best-effort: a failed or invalid extraction must
+      // never break the conversation or surface provider details.
+    } finally {
+      smartMemoryInFlight = false;
+    }
+  })();
+  return true;
 }
 
 const MEMORY_STOPWORDS = new Set([
@@ -883,8 +958,9 @@ async function startServer(): Promise<void> {
     res.status(403).json({ error: "Este recurso privado solo está disponible en local." });
   };
 
-  // Sized for inline base64 attachments (validated per-file in parseAttachments).
-  app.use(express.json({ limit: "16mb" }));
+  // Sized for inline base64 attachments (validated per-file in
+  // parseAttachments: 16 MB decoded total, ~22 MB once base64-encoded).
+  app.use(express.json({ limit: "24mb" }));
 
   // JSON body errors (too large / malformed) without internal details.
   app.use((err: unknown, _req: Request, res: Response, next: () => void) => {
@@ -938,6 +1014,8 @@ async function startServer(): Promise<void> {
       memory: {
         available: localFileAvailable(MEMORY_FILE),
         localOnly: !ALLOW_REMOTE_MEMORY,
+        smartEnabled: SMART_MEMORY_ENABLED,
+        smartAvailable: SMART_MEMORY_ENABLED && geminiConfigured,
       },
       metrics: {
         enabled: METRICS_ENABLED,
@@ -1203,6 +1281,10 @@ async function startServer(): Promise<void> {
         `Tone aligned with ${mood} mood`
       ).catch(() => {});
 
+      // Smart memory runs after the reply, never blocking it.
+      const smartMemoryPending =
+        mode === "chat" ? scheduleSmartMemoryExtraction(userPrompt, lang) : false;
+
       recordMetric({
         endpoint: "/api/iris/think",
         status: 200,
@@ -1224,6 +1306,7 @@ async function startServer(): Promise<void> {
             : 0,
         memorySaved: memoryExtraction.saved.map((m) => m.text),
         memoryRejectedSensitive: memoryExtraction.rejectedSensitive,
+        smartMemoryPending,
       });
     } catch (err: unknown) {
       const publicError = toPublicError(err, "Iris no pudo pensar la respuesta. Inténtalo de nuevo.");
@@ -1448,7 +1531,9 @@ async function startServer(): Promise<void> {
       for (const attachment of attachments) {
         if (attachment.text) {
           attachmentParts.push({
-            text: `Documento adjunto "${attachment.name}":\n${attachment.text}`,
+            text: attachment.textTruncated
+              ? `Extracto del documento adjunto "${attachment.name}" (documento completo: ${attachment.originalTextChars ?? "?"} caracteres; NO lo leíste entero, no afirmes haberlo leído completo):\n${attachment.text}`
+              : `Documento adjunto "${attachment.name}":\n${attachment.text}`,
           });
         } else if (attachment.dataBase64) {
           attachmentParts.push({
@@ -1592,6 +1677,13 @@ async function startServer(): Promise<void> {
           : 0;
 
       writeEvent({ type: "thought", reply, mood, gesture, gazeX, gazeY });
+
+      // Smart memory: fire-and-forget after the reply exists, in parallel
+      // with speech synthesis, so it never delays Iris's voice. The UI
+      // shows a discreet "recordando…" and refreshes the memory panel.
+      if (mode === "chat" && scheduleSmartMemoryExtraction(userPrompt, lang)) {
+        writeEvent({ type: "memory-pending" });
+      }
 
       const styleNote = `Tone aligned with ${mood} mood`;
 

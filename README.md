@@ -105,17 +105,27 @@ Hasta 3 archivos por mensaje, validados en cliente y servidor:
 | Tipo | Formatos | Tamaño máximo |
 | --- | --- | --- |
 | Imagen | PNG, JPEG, WebP, GIF | 4 MB |
-| Video | MP4, WebM, MOV | 10 MB |
-| Documento | PDF | 8 MB |
-| Texto | .txt, .md (se extrae en el cliente) | 512 KB |
+| Video | MP4, WebM, MOV | 14 MB |
+| Documento | PDF | 12 MB |
+| Texto | .txt, .md (se extrae en el cliente) | 2 MB |
 
-Las imágenes, videos cortos y PDFs se envían a Gemini como datos inline
-(multimodal) y el texto extraído se incluye en el contexto, para que Iris
-dé su apreciación con voz.
+Las imágenes, videos y PDFs se envían a Gemini como datos inline
+(multimodal), con un total máximo de 16 MB por mensaje. Son límites
+conservadores a propósito: el navegador envía base64 dentro del JSON, así
+que cada MB extra se paga en subida, memoria del servidor y costo del
+proveedor. El texto extraído se incluye en el contexto; si el documento es
+muy largo, Iris recibe un **extracto transparente** (inicio y final, hasta
+48.000 caracteres) marcado como extracto, y sabe que no lo leyó completo.
 
-**Limitación / segunda fase:** los videos grandes no se soportan todavía;
-hará falta subirlos con la Files API de Gemini (subida por partes y espera
-de procesamiento) en vez de base64 inline.
+**Video más grande / Files API (diseño, aún no implementado):** subir
+videos de decenas de MB por base64 en JSON no es limpio ni seguro sin
+probarlo con una clave real. El paso correcto es un endpoint de subida
+multipart en streaming a un archivo temporal, subirlo con la Files API de
+Gemini (`ai.files.upload`), esperar a que el archivo esté `ACTIVE` con
+timeout, referenciar su URI en la conversación y borrarlo después
+(`ai.files.delete`), con límites claros de tamaño/duración y errores en
+español. Hasta implementarlo y probarlo en vivo, Iris **no** finge soportar
+videos grandes: el límite real hoy es 14 MB inline.
 
 ## Presencia viva: escucha continua y cámara
 
@@ -161,10 +171,20 @@ como asistente para negocios manteniendo la misma calidez.
 ## Memoria privada
 
 Iris recuerda lo durable: tu nombre, gustos, preferencias y proyectos,
-además de lo que le pidas explícitamente con «recuerda que…». La
-extracción es conservadora y transparente (sin llamadas extra al modelo):
-solo guarda frases durables en primera persona y te avisa en la interfaz
-cuando guarda algo.
+además de lo que le pidas explícitamente con «recuerda que…». Hay dos vías:
+
+- **Conservadora** (siempre, sin clave): patrones transparentes en el
+  servidor guardan frases durables en primera persona y la interfaz avisa.
+- **Inteligente** (opcional, con `GEMINI_API_KEY`): tras responder, una
+  llamada ligera y asíncrona al modelo propone como máximo 2 recuerdos
+  durables de tus propias palabras. No bloquea ni retrasa su voz, no guarda
+  transcripciones ni contenido de adjuntos, y el servidor re-valida cada
+  propuesta con las mismas reglas de sensibles, duplicados y límites; lo
+  inválido se descarta en silencio. La interfaz muestra «Iris está
+  recordando…» y refresca el panel. Se apaga con `IRIS_SMART_MEMORY=0`;
+  sin clave, el comportamiento conservador sigue igual. Ojo de privacidad:
+  tu mensaje ya viaja a Gemini para la respuesta, y la extracción lo envía
+  una segunda vez; por eso es desactivable.
 
 - **Dónde vive:** en un archivo local `data/iris-memory.json`, ignorado
   por git. Nunca se sube a GitHub ni a ningún servicio; solo se inyectan
@@ -194,7 +214,7 @@ protege para que pueda crecer sin sustos:
   servidor responde `429` en español con cabeceras `RateLimit-*` y
   `Retry-After`. Se ajustan con `IRIS_RATE_LIMIT_WINDOW_MS`,
   `IRIS_RATE_LIMIT_MAX` e `IRIS_MEMORY_RATE_LIMIT_MAX` en `.env`.
-  Los límites de tamaño de adjuntos (ver arriba) y de cuerpo JSON (16 MB)
+  Los límites de tamaño de adjuntos (ver arriba) y de cuerpo JSON (24 MB, para el base64 de los adjuntos)
   se mantienen, y las llamadas externas tienen timeout
   (`IRIS_EXTERNAL_TIMEOUT_MS`, 30 s por defecto; los motores de voz de
   Hugging Face ya tenían el suyo). El catálogo de motores se cachea

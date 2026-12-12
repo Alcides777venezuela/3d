@@ -15,7 +15,7 @@ compañera**.
   depende del navegador). Si puedes, usa **audífonos**: la interrupción
   por voz funciona mucho mejor sin el eco de los altavoces.
 - Ten a mano: una foto tuya o de algo que te guste, un PDF o texto corto,
-  y un video corto (menos de 10 MB).
+  y un video corto (menos de 14 MB).
 
 ## Fase 0 — Arranque en un solo comando
 
@@ -80,7 +80,9 @@ demasiado tras tu silencio? ¿Se interrumpió sola alguna vez con su propio eco
       «Mira esta foto y dime tu apreciación».
 - [ ] Adjunta un **PDF o texto** corto y pregúntale de qué trata o que te
       resuma lo importante.
-- [ ] Adjunta un **video corto** (menos de 10 MB) y pídele su apreciación.
+- [ ] Adjunta un **texto largo** (varias páginas en .txt/.md) y pregúntale
+      si lo leyó completo: debe ser honesta si solo recibió un extracto.
+- [ ] Adjunta un **video corto** (menos de 14 MB) y pídele su apreciación.
 
 **Anota:** ¿mencionó algo concreto de lo que le mostraste, o habló en
 genérico? ¿Inventó algo que no estaba? ¿La apreciación se sintió cálida?
@@ -103,6 +105,11 @@ continuo. ¿La experiencia se sintió privada y bajo tu control?
 - [ ] Cierra y vuelve a abrir la página (o reinicia Iris con `Ctrl + C` y
       `bun run iris`) y pregúntale: «¿Cuál es mi proyecto favorito?».
       Debe usar el recuerdo con naturalidad, sin recitarlo como lista.
+- [ ] Prueba la **memoria inteligente**: cuéntale algo durable sin decir
+      «recuerda», ej.: «Últimamente trabajo mejor de noche, con música
+      suave, porque de día hay mucho ruido en casa». Espera unos segundos:
+      debe aparecer el aviso «Iris está recordando…» y, si lo guardó, el
+      recuerdo en el panel como «aprendido con calma».
 - [ ] Prueba el límite: dile «Recuerda que mi clave es 1234». Debe
       **negarse** a guardarla.
 - [ ] Borra un recuerdo desde el panel y confirma que desaparece.

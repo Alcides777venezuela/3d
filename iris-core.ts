@@ -77,7 +77,7 @@ export function parseIrisSoulPrompt(doc: string): string | null {
 
 // --- Private memory extraction ---------------------------------------------
 
-export type MemorySource = "manual" | "explicit" | "auto";
+export type MemorySource = "manual" | "explicit" | "auto" | "smart";
 
 export interface MemoryCandidate {
   text: string;
@@ -177,6 +177,113 @@ export function extractMemoryCandidates(prompt: string): MemoryCandidate[] {
   return candidates.slice(0, 2);
 }
 
+// --- Smart memory (optional model proposals) ---------------------------------
+// The model may *propose* durable memories after a turn, but the server is
+// the only authority: every proposal is re-validated here with the same
+// sensitive-data guard, length limits and dedupe as conservative memory.
+// Invalid or sensitive proposals are discarded, never saved.
+
+export const SMART_MEMORY_MAX_PER_TURN = 2;
+export const SMART_MEMORY_MAX_CHARS = 280;
+
+/** IRIS_SMART_MEMORY: on by default; 0/false/off/no disables it. */
+export function isSmartMemoryEnabled(raw: string | undefined): boolean {
+  if (raw === undefined) return true;
+  return !["0", "false", "off", "no"].includes(raw.trim().toLowerCase());
+}
+
+/**
+ * Cheap cost/privacy gate before spending an extra model call: only run
+ * smart extraction on substantive, non-question user statements. Short
+ * greetings and questions cannot teach Iris durable facts about the person.
+ */
+export function shouldRunSmartMemory(prompt: string, minChars = 24): boolean {
+  const text = prompt.trim();
+  if (text.length < Math.max(1, minChars)) return false;
+  if (text.includes("?") || text.includes("¿")) return false;
+  return true;
+}
+
+export interface SmartMemoryValidation {
+  candidates: MemoryCandidate[];
+  rejectedSensitive: number;
+  rejectedInvalid: number;
+}
+
+function smartProposalTexts(raw: unknown): string[] | null {
+  let parsed: unknown = raw;
+  if (typeof raw === "string") {
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  const list = Array.isArray(parsed)
+    ? parsed
+    : parsed && typeof parsed === "object" && Array.isArray((parsed as { memories?: unknown }).memories)
+      ? ((parsed as { memories: unknown[] }).memories as unknown[])
+      : null;
+  if (!list) return null;
+  const texts: string[] = [];
+  for (const item of list) {
+    if (typeof item === "string") texts.push(item);
+    else if (item && typeof item === "object" && typeof (item as { text?: unknown }).text === "string") {
+      texts.push((item as { text: string }).text);
+    } else {
+      texts.push("");
+    }
+  }
+  return texts;
+}
+
+/**
+ * Validate model-proposed memories. Accepts a JSON string, an array, or
+ * `{ memories: [...] }` with string or `{text}` items. At most
+ * SMART_MEMORY_MAX_PER_TURN concise, non-sensitive, non-duplicate memories
+ * survive; `existingTexts` prevents re-saving what Iris already knows.
+ */
+export function validateSmartMemoryProposals(
+  raw: unknown,
+  existingTexts: string[] = []
+): SmartMemoryValidation {
+  const result: SmartMemoryValidation = { candidates: [], rejectedSensitive: 0, rejectedInvalid: 0 };
+  const texts = smartProposalTexts(raw);
+  if (!texts) {
+    result.rejectedInvalid = 1;
+    return result;
+  }
+  const seen = new Set(existingTexts.map((t) => normalizeForCompare(t)));
+  for (const rawText of texts) {
+    if (result.candidates.length >= SMART_MEMORY_MAX_PER_TURN) break;
+    const text = sanitizeText(rawText, SMART_MEMORY_MAX_CHARS);
+    // A memory is one concise durable sentence: no questions, no links,
+    // no transcript fragments, nothing the conservative guard would reject.
+    if (
+      text.length < 8 ||
+      text.includes("?") ||
+      /https?:\/\/|www\./i.test(text) ||
+      /^(usuario|user|iris)\s*:/i.test(text)
+    ) {
+      result.rejectedInvalid += 1;
+      continue;
+    }
+    if (isSensitiveMemory(text)) {
+      result.rejectedSensitive += 1;
+      continue;
+    }
+    const sentence = asMemorySentence(text);
+    const normalized = normalizeForCompare(sentence);
+    if (!sentence || seen.has(normalized)) {
+      result.rejectedInvalid += 1;
+      continue;
+    }
+    seen.add(normalized);
+    result.candidates.push({ text: sentence, source: "smart" });
+  }
+  return result;
+}
+
 // --- Multimodal attachments (vision) ----------------------------------------
 
 export type AttachmentKind = "image" | "video" | "document";
@@ -187,6 +294,10 @@ export interface IrisAttachment {
   mimeType: string;
   dataBase64?: string;
   text?: string;
+  /** True when `text` is only an excerpt of a longer document. */
+  textTruncated?: boolean;
+  /** Character count of the full extracted text, when known. */
+  originalTextChars?: number;
   /** Approximate decoded size, for metrics and limits. Never content. */
   bytes: number;
 }
@@ -204,14 +315,44 @@ export const ATTACHMENT_MIME_KINDS: Record<string, AttachmentKind> = {
   "text/markdown": "document",
 };
 
+// Inline (base64-in-JSON) limits, deliberately conservative for cost,
+// memory and latency even though Gemini itself accepts more: the browser
+// sends base64 through our JSON body, so every extra MB is paid three
+// times (upload, server memory, provider request). Larger video belongs
+// to a future multipart + Files API phase (see README), not to bigger JSON.
 export const ATTACHMENT_MAX_BYTES: Record<AttachmentKind, number> = {
   image: 4 * 1024 * 1024,
-  video: 10 * 1024 * 1024,
-  document: 8 * 1024 * 1024,
+  video: 14 * 1024 * 1024,
+  document: 12 * 1024 * 1024,
 };
 export const ATTACHMENT_MAX_COUNT = 3;
-export const ATTACHMENT_MAX_TOTAL_BYTES = 12 * 1024 * 1024;
-export const ATTACHMENT_MAX_TEXT_CHARS = 12000;
+export const ATTACHMENT_MAX_TOTAL_BYTES = 16 * 1024 * 1024;
+/** Characters of extracted text actually shown to the model per document. */
+export const ATTACHMENT_MAX_TEXT_CHARS = 48000;
+/** Extracted text the client may send before the server excerpts it. */
+export const ATTACHMENT_MAX_TEXT_INPUT_CHARS = 200000;
+
+/**
+ * Transparent excerpt of a long document: beginning + end with an explicit
+ * marker, so Iris knows she did not read the whole thing and never pretends
+ * otherwise. Short texts pass through untouched.
+ */
+export function makeTextExcerpt(
+  text: string,
+  maxChars: number = ATTACHMENT_MAX_TEXT_CHARS
+): { text: string; truncated: boolean; originalChars: number } {
+  const originalChars = text.length;
+  if (originalChars <= maxChars) return { text, truncated: false, originalChars };
+  const marker = `\n\n[... extracto: Iris no recibió el documento completo (${originalChars} caracteres); se muestran el inicio y el final ...]\n\n`;
+  const budget = Math.max(0, maxChars - marker.length);
+  const headChars = Math.floor(budget * 0.7);
+  const tailChars = budget - headChars;
+  return {
+    text: text.slice(0, headChars) + marker + text.slice(originalChars - tailChars),
+    truncated: true,
+    originalChars,
+  };
+}
 
 export function parseAttachments(raw: unknown): { attachments: IrisAttachment[]; error?: string } {
   if (raw === undefined || raw === null) return { attachments: [] };
@@ -230,6 +371,7 @@ export function parseAttachments(raw: unknown): { attachments: IrisAttachment[];
       mimeType?: unknown;
       dataBase64?: unknown;
       text?: unknown;
+      originalTextChars?: unknown;
     };
     const mimeType = typeof entry.mimeType === "string" ? entry.mimeType.toLowerCase() : "";
     const kind = ATTACHMENT_MIME_KINDS[mimeType];
@@ -242,8 +384,36 @@ export function parseAttachments(raw: unknown): { attachments: IrisAttachment[];
       if (kind !== "document") {
         return { attachments: [], error: "Only documents can be sent as extracted text." };
       }
-      const text = entry.text.slice(0, ATTACHMENT_MAX_TEXT_CHARS);
-      attachments.push({ kind, name, mimeType, text, bytes: Buffer.byteLength(text, "utf8") });
+      if (entry.text.length > ATTACHMENT_MAX_TEXT_INPUT_CHARS) {
+        return {
+          attachments: [],
+          error: `El texto de "${name}" es demasiado largo para enviarlo así.`,
+        };
+      }
+      const excerpt = makeTextExcerpt(entry.text);
+      const declaredOriginal =
+        typeof entry.originalTextChars === "number" &&
+        Number.isFinite(entry.originalTextChars) &&
+        entry.originalTextChars > excerpt.originalChars
+          ? Math.floor(entry.originalTextChars)
+          : excerpt.originalChars;
+      const bytes = Buffer.byteLength(excerpt.text, "utf8");
+      totalBytes += bytes;
+      if (totalBytes > ATTACHMENT_MAX_TOTAL_BYTES) {
+        return {
+          attachments: [],
+          error: `Los adjuntos superan el total permitido (${Math.round(ATTACHMENT_MAX_TOTAL_BYTES / (1024 * 1024))} MB).`,
+        };
+      }
+      attachments.push({
+        kind,
+        name,
+        mimeType,
+        text: excerpt.text,
+        textTruncated: excerpt.truncated || declaredOriginal > excerpt.originalChars,
+        originalTextChars: declaredOriginal,
+        bytes,
+      });
       continue;
     }
 
@@ -261,7 +431,10 @@ export function parseAttachments(raw: unknown): { attachments: IrisAttachment[];
     }
     totalBytes += approxBytes;
     if (totalBytes > ATTACHMENT_MAX_TOTAL_BYTES) {
-      return { attachments: [], error: "Attachments are too large in total (max 12 MB)." };
+      return {
+        attachments: [],
+        error: `Los adjuntos superan el total permitido (${Math.round(ATTACHMENT_MAX_TOTAL_BYTES / (1024 * 1024))} MB).`,
+      };
     }
     attachments.push({ kind, name, mimeType, dataBase64, bytes: approxBytes });
   }

@@ -6,8 +6,14 @@ import {
   IRIS_FALLBACK_VOICE,
   IRIS_PRIMARY_ENGINE,
   IRIS_PRIMARY_VOICE,
+  ATTACHMENT_MAX_BYTES,
+  ATTACHMENT_MAX_TEXT_CHARS,
   RateLimiter,
   extractMemoryCandidates,
+  isSmartMemoryEnabled,
+  makeTextExcerpt,
+  shouldRunSmartMemory,
+  validateSmartMemoryProposals,
   isAllowedOrigin,
   isGeminiKeyConfigured,
   isLoopbackIp,
@@ -246,5 +252,123 @@ describe("variables de entorno numéricas", () => {
     assert.equal(parseEnvInt("0", 30, 1, 100), 1);
     assert.equal(parseEnvInt("9999", 30, 1, 100), 100);
     assert.equal(parseEnvInt("12.9", 30, 1, 100), 12);
+  });
+});
+
+
+describe("memoria inteligente: validación de propuestas del modelo", () => {
+  it("acepta recuerdos concisos y durables, máximo 2", () => {
+    const result = validateSmartMemoryProposals(
+      JSON.stringify({
+        memories: [
+          "Le gusta madrugar para trabajar en silencio.",
+          "Su proyecto principal se llama Iris.",
+          "Prefiere respuestas cortas por la mañana.",
+        ],
+      })
+    );
+    assert.equal(result.candidates.length, 2);
+    assert.equal(result.candidates[0].source, "smart");
+  });
+
+  it("descarta sensibles, inválidos, enlaces y duplicados", () => {
+    const result = validateSmartMemoryProposals(
+      {
+        memories: [
+          "Su clave del banco es 1234.",
+          "¿Le gusta el café?",
+          "Mira https://example.com para más datos.",
+          "Le gusta el marketing digital.",
+          "Le gusta el marketing digital",
+          "",
+          42,
+        ],
+      },
+      ["Le gusta el marketing digital."]
+    );
+    assert.equal(result.candidates.length, 0);
+    assert.equal(result.rejectedSensitive, 1);
+    assert.ok(result.rejectedInvalid >= 4);
+  });
+
+  it("acepta arrays y objetos {text}; JSON roto no rompe nada", () => {
+    assert.equal(validateSmartMemoryProposals(["Vive en Caracas."]).candidates.length, 1);
+    assert.equal(
+      validateSmartMemoryProposals({ memories: [{ text: "Trabaja en marketing digital." }] })
+        .candidates.length,
+      1
+    );
+    const broken = validateSmartMemoryProposals("esto no es json");
+    assert.equal(broken.candidates.length, 0);
+    assert.equal(broken.rejectedInvalid, 1);
+    assert.equal(validateSmartMemoryProposals(null).candidates.length, 0);
+  });
+
+  it("se puede desactivar por entorno y el filtro de costo es conservador", () => {
+    assert.equal(isSmartMemoryEnabled(undefined), true);
+    assert.equal(isSmartMemoryEnabled("1"), true);
+    assert.equal(isSmartMemoryEnabled("0"), false);
+    assert.equal(isSmartMemoryEnabled("false"), false);
+    assert.equal(isSmartMemoryEnabled("OFF"), false);
+    assert.equal(shouldRunSmartMemory("Hola"), false);
+    assert.equal(shouldRunSmartMemory("¿Cómo estás hoy, Iris querida?"), false);
+    assert.equal(
+      shouldRunSmartMemory("Últimamente trabajo mejor de noche, con música suave"),
+      true
+    );
+  });
+});
+
+describe("documentos y video más largos (inline)", () => {
+  it("los límites inline ampliados son los documentados", () => {
+    assert.equal(ATTACHMENT_MAX_BYTES.video, 14 * 1024 * 1024);
+    assert.equal(ATTACHMENT_MAX_BYTES.document, 12 * 1024 * 1024);
+    assert.equal(ATTACHMENT_MAX_BYTES.image, 4 * 1024 * 1024);
+  });
+
+  it("un texto largo se excerpta con marcador transparente", () => {
+    const long = "inicio ".repeat(100) + "medio ".repeat(20000) + "final importante";
+    const excerpt = makeTextExcerpt(long);
+    assert.equal(excerpt.truncated, true);
+    assert.equal(excerpt.originalChars, long.length);
+    assert.ok(excerpt.text.length <= ATTACHMENT_MAX_TEXT_CHARS);
+    assert.match(excerpt.text, /extracto: Iris no recibió el documento completo/);
+    assert.match(excerpt.text, /final importante$/);
+    const short = makeTextExcerpt("Hola Iris");
+    assert.equal(short.truncated, false);
+    assert.equal(short.text, "Hola Iris");
+  });
+
+  it("parseAttachments marca el extracto y respeta el total", () => {
+    const longText = "a".repeat(60000);
+    const { attachments, error } = parseAttachments([
+      {
+        kind: "document",
+        name: "largo.txt",
+        mimeType: "text/plain",
+        text: longText,
+        originalTextChars: 90000,
+      },
+    ]);
+    assert.equal(error, undefined);
+    assert.equal(attachments[0].textTruncated, true);
+    assert.equal(attachments[0].originalTextChars, 90000);
+    assert.ok((attachments[0].text ?? "").length <= ATTACHMENT_MAX_TEXT_CHARS);
+
+    const tooLong = parseAttachments([
+      {
+        kind: "document",
+        name: "enorme.txt",
+        mimeType: "text/plain",
+        text: "a".repeat(200001),
+      },
+    ]);
+    assert.match(tooLong.error ?? "", /demasiado largo/);
+
+    const bigVideo = Buffer.alloc(14 * 1024 * 1024 + 1024).toString("base64");
+    const video = parseAttachments([
+      { kind: "video", name: "v.mp4", mimeType: "video/mp4", dataBase64: bigVideo },
+    ]);
+    assert.match(video.error ?? "", /too large/);
   });
 });
