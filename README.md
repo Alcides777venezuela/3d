@@ -31,6 +31,7 @@ Verificación:
 ```bash
 bun run lint       # tsc --noEmit
 bun run build      # build de producción del frontend (dist/)
+bun run test       # pruebas offline (sin secretos ni red)
 ```
 
 ## Cómo funciona
@@ -155,3 +156,44 @@ cuando guarda algo.
 Sin `GEMINI_API_KEY` la memoria igual funciona (guardar, listar y borrar);
 lo que no se puede verificar sin clave es la conversación de extremo a
 extremo usando esos recuerdos.
+
+## Endurecimiento: límites, seguridad, costos y pruebas
+
+Iris está pensada primero como compañera personal local, y esta fase la
+protege para que pueda crecer sin sustos:
+
+- **Límites de uso por IP**: los endpoints de conversación
+  (`/api/iris/stream`, `/think`, `/voice`) admiten por defecto 30
+  solicitudes por minuto y los de memoria/métricas 60. Al excederlos, el
+  servidor responde `429` en español con cabeceras `RateLimit-*` y
+  `Retry-After`. Se ajustan con `IRIS_RATE_LIMIT_WINDOW_MS`,
+  `IRIS_RATE_LIMIT_MAX` e `IRIS_MEMORY_RATE_LIMIT_MAX` en `.env`.
+  Los límites de tamaño de adjuntos (ver arriba) y de cuerpo JSON (16 MB)
+  se mantienen, y las llamadas externas tienen timeout
+  (`IRIS_EXTERNAL_TIMEOUT_MS`, 30 s por defecto; los motores de voz de
+  Hugging Face ya tenían el suyo). El catálogo de motores se cachea
+  5 minutos para no golpear la API de Hugging Face en cada carga.
+- **Protección**: cabeceras de seguridad básicas (`nosniff`,
+  `Referrer-Policy`, `Permissions-Policy` con micrófono/cámara solo para
+  Iris y CSP en producción), peticiones de navegador solo desde el mismo
+  origen, POST solo con JSON, y errores públicos en español sin rutas
+  locales, stack traces ni claves. La clave de Gemini vive **solo** en el
+  `.env` del servidor (ignorado por git); nunca va al frontend ni a las
+  respuestas.
+- **Memoria y métricas privadas**: los endpoints de memoria y el resumen
+  de métricas solo responden desde la propia máquina (loopback). Si algún
+  día Iris se expone fuera, hay que poner autenticación real antes de
+  activar `IRIS_ALLOW_REMOTE_MEMORY=1`; y si va detrás de un proxy de
+  confianza, `IRIS_TRUST_PROXY=1` para que los límites vean la IP real.
+- **Costos y observabilidad local**: cada turno deja una línea en
+  `data/iris-metrics.jsonl` (ignorado por git, rota a los 5 MB) con
+  latencia total, hasta el primer texto y hasta el primer audio, motor,
+  si hubo fallback, tamaño de adjuntos y código de error. **Nunca** guarda
+  texto de conversaciones ni audio, y no hay analítica externa. El resumen
+  se consulta en `GET /api/iris/metrics/summary` (solo local) y se puede
+  apagar con `IRIS_METRICS_ENABLED=0`.
+- **Pruebas automáticas**: `bun run test` corre una suite rápida y offline
+  (sin secretos ni red) sobre la lógica pura de `iris-core.ts`: extracción
+  y rechazo de memoria sensible, validación de adjuntos, rate limiter,
+  voz principal, parseo del alma, origen/loopback, errores seguros y
+  resumen de métricas.
