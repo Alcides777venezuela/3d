@@ -41,6 +41,29 @@ export function parseEnvInt(raw: string | undefined, fallback: number, min: numb
   return Math.max(min, Math.min(max, Math.floor(parsed)));
 }
 
+/**
+ * Whether a Gemini key looks configured, without ever exposing its value.
+ * Empty values and the placeholders shipped in .env.example do not count,
+ * so health checks and error messages can say "not configured" honestly
+ * instead of failing later against the provider.
+ */
+export function isGeminiKeyConfigured(raw: string | undefined): boolean {
+  const value = (raw ?? "").trim().replace(/^['"]|['"]$/g, "").trim();
+  if (value.length < 8) return false;
+  const lower = value.toLowerCase();
+  const placeholders = [
+    "my_gemini_api_key",
+    "your_gemini_api_key",
+    "your-api-key",
+    "changeme",
+    "replace_me",
+    "placeholder",
+  ];
+  if (placeholders.some((p) => lower.includes(p))) return false;
+  if (/^x+$/.test(lower) || value.startsWith("<")) return false;
+  return true;
+}
+
 // --- Soul -----------------------------------------------------------------
 
 export const IRIS_SOUL_FALLBACK =

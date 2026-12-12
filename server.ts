@@ -12,6 +12,7 @@ import {
   RateLimiter,
   extractMemoryCandidates,
   isAllowedOrigin,
+  isGeminiKeyConfigured,
   isLoopbackIp,
   isSensitiveMemory,
   normalizeForCompare,
@@ -30,8 +31,29 @@ import {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+// App root works in every layout: dev runs server.ts from the repo root,
+// production runs the compiled dist/server.mjs one level below it. Soul,
+// dist/, memory and metrics are all resolved from here, never from the
+// compiled file's folder.
+function findAppRoot(): string {
+  const candidates = [__dirname, path.dirname(__dirname), process.cwd()];
+  for (const candidate of candidates) {
+    if (
+      fs.existsSync(path.join(candidate, "package.json")) &&
+      fs.existsSync(path.join(candidate, "IRIS_SOUL.md"))
+    ) {
+      return candidate;
+    }
+  }
+  return process.cwd();
+}
+const APP_ROOT = findAppRoot();
+
 const PORT = Number(process.env.PORT) || 3000;
-const IS_PROD = process.env.NODE_ENV === "production";
+// The compiled production server lives in dist/, so running it is
+// production even if NODE_ENV was not set by the shell.
+const IS_PROD =
+  process.env.NODE_ENV === "production" || path.basename(__dirname) === "dist";
 
 // Hardening knobs (see README). Defaults suit a personal companion used
 // locally; raise them in .env if Iris ever serves more people.
@@ -43,7 +65,7 @@ const TRUST_PROXY = process.env.IRIS_TRUST_PROXY === "1";
 const ALLOW_REMOTE_MEMORY = process.env.IRIS_ALLOW_REMOTE_MEMORY === "1";
 const METRICS_ENABLED = process.env.IRIS_METRICS_ENABLED !== "0";
 const METRICS_FILE =
-  process.env.IRIS_METRICS_FILE || path.join(__dirname, "data", "iris-metrics.jsonl");
+  process.env.IRIS_METRICS_FILE || path.join(APP_ROOT, "data", "iris-metrics.jsonl");
 
 interface CachedVoiceEntry {
   buffer: Buffer;
@@ -155,11 +177,11 @@ function setCachedAudio(key: string, entry: CachedVoiceEntry): void {
 
 function getAiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) {
+  if (!isGeminiKeyConfigured(apiKey)) {
     throw new Error("GEMINI_API_KEY is not configured.");
   }
   return new GoogleGenAI({
-    apiKey,
+    apiKey: (apiKey as string).trim(),
     apiVersion: "v1beta",
     httpOptions: {
       timeout: EXTERNAL_TIMEOUT_MS,
@@ -581,6 +603,7 @@ function synthesizeWithFallbackCached(
 // file (git-ignored, never uploaded) the person can inspect and erase.
 function loadIrisSoulPrompt(): string {
   const candidates = [
+    path.join(APP_ROOT, "IRIS_SOUL.md"),
     path.join(__dirname, "IRIS_SOUL.md"),
     path.join(process.cwd(), "IRIS_SOUL.md"),
   ];
@@ -605,7 +628,7 @@ interface IrisMemory {
 }
 
 const MEMORY_FILE =
-  process.env.IRIS_MEMORY_FILE || path.join(__dirname, "data", "iris-memory.json");
+  process.env.IRIS_MEMORY_FILE || path.join(APP_ROOT, "data", "iris-memory.json");
 const MEMORY_MAX_COUNT = 200;
 const MEMORY_MAX_CHARS = 280;
 const MEMORY_PROMPT_MAX = 8;
@@ -878,6 +901,54 @@ async function startServer(): Promise<void> {
       return;
     }
     next();
+  });
+
+  // Health check for Alcides's final test: is Iris alive and ready?
+  // Booleans only — never the key, paths, memory content or counts.
+  const localFileAvailable = (file: string): boolean => {
+    try {
+      if (fs.existsSync(file)) {
+        fs.accessSync(file, fs.constants.R_OK | fs.constants.W_OK);
+        return true;
+      }
+      // Not created yet is fine if the nearest existing folder is writable.
+      let dir = path.dirname(file);
+      while (!fs.existsSync(dir) && path.dirname(dir) !== dir) dir = path.dirname(dir);
+      fs.accessSync(dir, fs.constants.W_OK);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  app.get("/api/iris/health", memoryRateLimit, (_req: Request, res: Response) => {
+    const geminiConfigured = isGeminiKeyConfigured(process.env.GEMINI_API_KEY);
+    res.setHeader("Cache-Control", "no-store");
+    res.json({
+      ok: true,
+      status: geminiConfigured ? "ready" : "needs_configuration",
+      server: "ok",
+      mode: IS_PROD ? "production" : "development",
+      geminiConfigured,
+      readyForConversation: geminiConfigured,
+      primaryVoice: {
+        engine: IRIS_PRIMARY_ENGINE,
+        voices: IRIS_PRIMARY_VOICE,
+        name: { es: "Dalia (es-MX)", en: "Ava Multilingual (en-US)" },
+      },
+      memory: {
+        available: localFileAvailable(MEMORY_FILE),
+        localOnly: !ALLOW_REMOTE_MEMORY,
+      },
+      metrics: {
+        enabled: METRICS_ENABLED,
+        available: METRICS_ENABLED && localFileAvailable(METRICS_FILE),
+        localOnly: !ALLOW_REMOTE_MEMORY,
+      },
+      checklist: "PRUEBA_IRIS.md",
+      message: geminiConfigured
+        ? "Iris está lista para conversar."
+        : "Iris vive, pero falta configurar GEMINI_API_KEY en el archivo .env para conversar.",
+    });
   });
 
   // Private local memory: inspect, add and erase what Iris remembers.
@@ -1633,20 +1704,29 @@ async function startServer(): Promise<void> {
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(__dirname, "dist");
+    const distDir = path.resolve(APP_ROOT, "dist");
     const distIndex = path.join(distDir, "index.html");
     app.use(express.static(distDir));
     app.get("*", (_req: Request, res: Response) => {
       if (fs.existsSync(distIndex)) {
         res.sendFile(distIndex);
       } else {
-        res.status(404).send("Build output not found.");
+        res
+          .status(503)
+          .send("Iris todavía no está compilada. Ejecuta: bun run iris");
       }
     });
   }
 
   app.listen(PORT, "0.0.0.0", () => {
-    console.log(`Iris server listening on http://0.0.0.0:${PORT}`);
+    const geminiConfigured = isGeminiKeyConfigured(process.env.GEMINI_API_KEY);
+    console.log(`Iris está despierta en http://localhost:${PORT}`);
+    console.log(
+      geminiConfigured
+        ? "Clave de Gemini: configurada. Lista para conversar."
+        : "Clave de Gemini: NO configurada. Pon GEMINI_API_KEY en .env y reinicia (ver PRUEBA_IRIS.md)."
+    );
+    console.log(`Salud: http://localhost:${PORT}/api/iris/health`);
   });
 }
 

@@ -9,6 +9,7 @@ import {
   RateLimiter,
   extractMemoryCandidates,
   isAllowedOrigin,
+  isGeminiKeyConfigured,
   isLoopbackIp,
   isSensitiveMemory,
   parseAttachments,
@@ -219,6 +220,22 @@ describe("métricas locales sin contenido", () => {
     assert.equal(summary.avgFirstAudioMs, 900);
     assert.equal(summary.attachmentBytes, 1000);
     assert.equal(summary.byEngine["edge-tts"], 2);
+  });
+});
+
+describe("clave de Gemini configurada (sin exponerla)", () => {
+  it("acepta un valor con pinta de clave real", () => {
+    assert.equal(isGeminiKeyConfigured("AIzaSyExampleKey1234567890"), true);
+    assert.equal(isGeminiKeyConfigured('  "AIzaSyExampleKey1234567890"  '), true);
+  });
+
+  it("rechaza vacío y los marcadores de .env.example", () => {
+    assert.equal(isGeminiKeyConfigured(undefined), false);
+    assert.equal(isGeminiKeyConfigured(""), false);
+    assert.equal(isGeminiKeyConfigured("MY_GEMINI_API_KEY"), false);
+    assert.equal(isGeminiKeyConfigured('"MY_GEMINI_API_KEY"'), false);
+    assert.equal(isGeminiKeyConfigured("xxxxxxxxxxxx"), false);
+    assert.equal(isGeminiKeyConfigured("<tu-clave-aqui>"), false);
   });
 });
 

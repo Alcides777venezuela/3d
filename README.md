@@ -21,16 +21,40 @@ mostrará un error claro al intentar responder.
 
 ## Ejecutar
 
+Arranque en un solo comando (compila interfaz + servidor y arranca en
+producción en <http://localhost:3000>):
+
 ```bash
 bun install
-bun run dev        # servidor + interfaz en http://localhost:3000
+cp .env.example .env   # pon tu GEMINI_API_KEY real; nunca subas .env
+bun run doctor         # revisión de salud en español, sin mostrar la clave
+bun run iris           # compila y despierta a Iris
 ```
+
+Con npm: `npm install`, `npm run doctor`, `npm run iris`.
+
+Para la prueba en vivo paso a paso (voz, escucha continua, visión, cámara,
+alma y memoria), sigue la lista pensada para Alcides:
+[**PRUEBA_IRIS.md**](PRUEBA_IRIS.md).
+
+Otros comandos:
+
+```bash
+bun run dev        # desarrollo con Vite (servidor + interfaz, puerto 3000)
+bun run build      # compila frontend (dist/) y servidor (dist/server.mjs)
+bun run start      # producción: node dist/server.mjs (requiere build previo)
+bun run doctor     # Node/Bun, .env y clave (sí/no), puerto y build
+```
+
+Salud en vivo: `GET /api/iris/health` dice si el servidor vive, si la clave
+de Gemini está configurada (sí/no, nunca el valor), la voz principal y si
+memoria/métricas están disponibles localmente.
 
 Verificación:
 
 ```bash
 bun run lint       # tsc --noEmit
-bun run build      # build de producción del frontend (dist/)
+bun run build      # build de producción (frontend + servidor)
 bun run test       # pruebas offline (sin secretos ni red)
 ```
 
@@ -45,7 +69,9 @@ bun run test       # pruebas offline (sin secretos ni red)
   adjuntos con vista previa, escucha
   continua opt-in con VAD y cámara en vivo con captura explícita de foto.
 - **Backend** (`server.ts`, Express):
-  - `GET /api/iris/spaces` — catálogo de motores/vozes.
+  - `GET /api/iris/health` — salud sin secretos: clave configurada (sí/no),
+    voz principal y disponibilidad local de memoria/métricas.
+  - `GET /api/iris/spaces` — catálogo de motores y voces.
   - `POST /api/iris/stream` — NDJSON en streaming: eventos `delta`,
     `thought`, `pcm` (PCM16LE mono, 16 kHz), `audio` (archivo codificado
     en base64), `done` y `error`. Acepta `prompt`, `lang` (`es`/`en`),
