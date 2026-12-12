@@ -23,6 +23,10 @@ import {
   parseIrisSoulPrompt,
   summarizeMetrics,
   toPublicError,
+  classifyGeminiFileState,
+  largeVideoMaxBytes,
+  shouldUseLargeVideoRoute,
+  validateLargeVideoUpload,
 } from "../iris-core.ts";
 
 describe("voz principal de Iris", () => {
@@ -370,5 +374,94 @@ describe("documentos y video más largos (inline)", () => {
       { kind: "video", name: "v.mp4", mimeType: "video/mp4", dataBase64: bigVideo },
     ]);
     assert.match(video.error ?? "", /too large/);
+  });
+});
+
+describe("video grande: validación y límites", () => {
+  const maxBytes = largeVideoMaxBytes(undefined);
+
+  it("el límite por defecto es 100 MB y se ajusta por entorno con clamp", () => {
+    assert.equal(maxBytes, 100 * 1024 * 1024);
+    assert.equal(largeVideoMaxBytes("50"), 50 * 1024 * 1024);
+    assert.equal(largeVideoMaxBytes("0"), 1 * 1024 * 1024);
+    assert.equal(largeVideoMaxBytes("99999"), 2048 * 1024 * 1024);
+    assert.equal(largeVideoMaxBytes("no-es-numero"), 100 * 1024 * 1024);
+  });
+
+  it("solo supera la vía inline por encima de 14 MB", () => {
+    assert.equal(shouldUseLargeVideoRoute(ATTACHMENT_MAX_BYTES.video), false);
+    assert.equal(shouldUseLargeVideoRoute(ATTACHMENT_MAX_BYTES.video + 1), true);
+  });
+
+  it("acepta MP4/WebM/MOV y normaliza el MIME", () => {
+    for (const [mimeType, filename, extension] of [
+      ["video/mp4", "a.mp4", ".mp4"],
+      ["video/webm", "a.webm", ".webm"],
+      ["video/quicktime", "a.mov", ".mov"],
+    ] as const) {
+      const result = validateLargeVideoUpload({ mimeType, filename, sizeBytes: 1024, maxBytes });
+      assert.equal(result.ok, true);
+      assert.equal(result.mimeType, mimeType);
+      assert.equal(result.extension, extension);
+    }
+  });
+
+  it("infiere el tipo por extensión si el MIME es genérico o vacío", () => {
+    const generic = validateLargeVideoUpload({
+      mimeType: "application/octet-stream",
+      filename: "grabacion.MOV",
+      sizeBytes: 1024,
+      maxBytes,
+    });
+    assert.equal(generic.ok, true);
+    assert.equal(generic.mimeType, "video/quicktime");
+    const empty = validateLargeVideoUpload({
+      mimeType: "",
+      filename: "clip.webm",
+      sizeBytes: 1024,
+      maxBytes,
+    });
+    assert.equal(empty.mimeType, "video/webm");
+  });
+
+  it("rechaza tipos no soportados con 400 en español", () => {
+    const result = validateLargeVideoUpload({
+      mimeType: "video/x-msvideo",
+      filename: "a.avi",
+      sizeBytes: 1024,
+      maxBytes,
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.status, 400);
+    assert.match(result.error ?? "", /MP4, WebM o MOV/);
+  });
+
+  it("rechaza vacío con 400 y exceso de tamaño con 413", () => {
+    const empty = validateLargeVideoUpload({
+      mimeType: "video/mp4",
+      filename: "a.mp4",
+      sizeBytes: 0,
+      maxBytes,
+    });
+    assert.equal(empty.status, 400);
+    const huge = validateLargeVideoUpload({
+      mimeType: "video/mp4",
+      filename: "a.mp4",
+      sizeBytes: maxBytes + 1,
+      maxBytes,
+    });
+    assert.equal(huge.status, 413);
+    assert.match(huge.error ?? "", /100 MB/);
+  });
+});
+
+describe("video grande: estados de la Files API", () => {
+  it("clasifica ACTIVE/PROCESSING/FAILED y lo desconocido", () => {
+    assert.equal(classifyGeminiFileState("ACTIVE"), "active");
+    assert.equal(classifyGeminiFileState("PROCESSING"), "processing");
+    assert.equal(classifyGeminiFileState("STATE_UNSPECIFIED"), "processing");
+    assert.equal(classifyGeminiFileState("FAILED"), "failed");
+    assert.equal(classifyGeminiFileState(undefined), "unknown");
+    assert.equal(classifyGeminiFileState("OTRA_COSA"), "unknown");
   });
 });

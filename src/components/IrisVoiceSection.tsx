@@ -30,6 +30,8 @@ import {
  *      { type: 'pcm', sampleRate: 16000, engine, dataBase64 }   // raw PCM16LE mono
  *      { type: 'audio', engine, mime, dataBase64 }              // encoded audio file
  *      { type: 'memory', saved, rejectedSensitive }
+ *  - POST /api/iris/video   -> multipart large video, same NDJSON events
+ *      plus { type: 'video-status', stage: 'uploading'|'processing'|'watching' }
  *      { type: 'done' }
  *      { type: 'error', status, error }
  *  - GET/POST/DELETE /api/iris/memory -> private local memories
@@ -65,6 +67,8 @@ interface PendingAttachment {
   kind: AttachmentKind;
   mimeType: string;
   previewUrl: string | null;
+  /** Video above the inline limit: travels via multipart + Files API. */
+  largeVideo: boolean;
 }
 
 const ATTACHMENT_RULES: Record<string, { kind: AttachmentKind; maxBytes: number }> = {
@@ -72,14 +76,18 @@ const ATTACHMENT_RULES: Record<string, { kind: AttachmentKind; maxBytes: number 
   'image/jpeg': { kind: 'image', maxBytes: 4 * 1024 * 1024 },
   'image/webp': { kind: 'image', maxBytes: 4 * 1024 * 1024 },
   'image/gif': { kind: 'image', maxBytes: 4 * 1024 * 1024 },
-  'video/mp4': { kind: 'video', maxBytes: 14 * 1024 * 1024 },
-  'video/webm': { kind: 'video', maxBytes: 14 * 1024 * 1024 },
-  'video/quicktime': { kind: 'video', maxBytes: 14 * 1024 * 1024 },
+  'video/mp4': { kind: 'video', maxBytes: 100 * 1024 * 1024 },
+  'video/webm': { kind: 'video', maxBytes: 100 * 1024 * 1024 },
+  'video/quicktime': { kind: 'video', maxBytes: 100 * 1024 * 1024 },
   'application/pdf': { kind: 'document', maxBytes: 12 * 1024 * 1024 },
   'text/plain': { kind: 'document', maxBytes: 2 * 1024 * 1024 },
   'text/markdown': { kind: 'document', maxBytes: 2 * 1024 * 1024 },
 };
 const MAX_ATTACHMENTS = 3;
+// Videos up to this size ride inline in JSON; above it they stream via
+// multipart to the Gemini Files API (server limit, default 100 MB).
+const INLINE_VIDEO_MAX_BYTES = 14 * 1024 * 1024;
+const DEFAULT_LARGE_VIDEO_MAX_BYTES = 100 * 1024 * 1024;
 
 function mimeForFile(file: File): string {
   if (file.type) return file.type.toLowerCase();
@@ -109,6 +117,7 @@ type StreamEvent =
   | { type: 'audio'; engine?: string; mime?: string; dataBase64?: string }
   | { type: 'memory'; saved?: string[]; rejectedSensitive?: boolean }
   | { type: 'memory-pending' }
+  | { type: 'video-status'; stage?: string }
   | { type: 'done' }
   | { type: 'error'; status?: number; error?: string };
 
@@ -200,14 +209,19 @@ const COPY = {
     emptyHint: 'Tu conversación con Iris aparecerá aquí.',
     chars: 'caracteres',
     attach: 'Adjuntar imagen, documento o video',
-    attachHint: 'Imagen hasta 4 MB · video hasta 14 MB · PDF hasta 12 MB · texto .txt/.md hasta 2 MB (Iris lee un extracto amplio si es muy largo)',
+    attachHint: 'Imagen hasta 4 MB · video corto hasta 14 MB y video grande hasta 100 MB · PDF hasta 12 MB · texto .txt/.md hasta 2 MB (Iris lee un extracto amplio si es muy largo)',
     removeAttachment: 'Quitar adjunto',
     attachmentOnly: 'Mira lo que te compartí y dime tu apreciación.',
     attached: 'Adjunto',
     tooManyFiles: 'Puedes adjuntar hasta 3 archivos a la vez.',
     unsupportedFile: 'Ese tipo de archivo no está soportado. Usa imagen, video, PDF, .txt o .md.',
     fileTooLarge: (name: string, maxMb: number) =>
-      `"${name}" es demasiado grande (máximo ${maxMb} MB). Para videos más grandes hará falta subida por partes con la Files API, una fase siguiente.`,
+      `"${name}" es demasiado grande (máximo ${maxMb} MB). Recórtalo o comprímelo e inténtalo de nuevo.`,
+    oneLargeVideo: 'Puedes subir un solo video grande por turno. Quita el otro video grande o envíalos por separado.',
+    largeVideoBadge: 'Video grande',
+    uploadingVideo: (percent: number) => `Subiendo tu video… ${percent}%`,
+    processingVideo: 'Iris está mirando tu video…',
+    watchingVideo: 'Iris está mirando tu video…',
     interruptHint: 'Puedes interrumpirla hablando o escribiendo de nuevo.',
     continuousStart: 'Activar escucha continua',
     continuousStop: 'Desactivar escucha continua',
@@ -267,14 +281,19 @@ const COPY = {
     emptyHint: 'Your conversation with Iris will appear here.',
     chars: 'characters',
     attach: 'Attach an image, document or video',
-    attachHint: 'Image up to 4 MB · video up to 14 MB · PDF up to 12 MB · .txt/.md text up to 2 MB (Iris reads a wide excerpt if it is very long)',
+    attachHint: 'Image up to 4 MB · short video up to 14 MB and large video up to 100 MB · PDF up to 12 MB · .txt/.md text up to 2 MB (Iris reads a wide excerpt if it is very long)',
     removeAttachment: 'Remove attachment',
     attachmentOnly: 'Look at what I shared and tell me what you think.',
     attached: 'Attachment',
     tooManyFiles: 'You can attach up to 3 files at a time.',
     unsupportedFile: 'That file type is not supported. Use an image, video, PDF, .txt or .md.',
     fileTooLarge: (name: string, maxMb: number) =>
-      `"${name}" is too large (max ${maxMb} MB). Larger videos will need chunked Files API uploads, a later phase.`,
+      `"${name}" is too large (max ${maxMb} MB). Trim or compress it and try again.`,
+    oneLargeVideo: 'You can upload only one large video per turn. Remove the other large video or send them separately.',
+    largeVideoBadge: 'Large video',
+    uploadingVideo: (percent: number) => `Uploading your video… ${percent}%`,
+    processingVideo: 'Iris is watching your video…',
+    watchingVideo: 'Iris is watching your video…',
     interruptHint: 'You can interrupt her by speaking or typing again.',
     continuousStart: 'Turn on continuous listening',
     continuousStop: 'Turn off continuous listening',
@@ -381,6 +400,11 @@ export function IrisVoiceSection() {
   const [continuousListening, setContinuousListening] = useState(false);
   const [cameraOn, setCameraOn] = useState(false);
   const [presenceNotice, setPresenceNotice] = useState<string | null>(null);
+  const [largeVideoMaxBytes, setLargeVideoMaxBytes] = useState(DEFAULT_LARGE_VIDEO_MAX_BYTES);
+  const [videoUpload, setVideoUpload] = useState<{
+    percent: number;
+    stage: 'uploading' | 'processing' | 'watching';
+  } | null>(null);
 
   const copy = COPY[lang];
   const engine = engines.find((e) => e.key === engineKey) ?? engines[0];
@@ -417,6 +441,7 @@ export function IrisVoiceSection() {
   const langRef = useRef<Lang>('es');
   const memoriesRef = useRef<IrisMemory[]>([]);
   const sendMessageRef = useRef<(text: string) => Promise<void>>(async () => {});
+  const videoXhrRef = useRef<XMLHttpRequest | null>(null);
 
   useEffect(() => {
     attachmentsRef.current = pendingAttachments;
@@ -441,7 +466,7 @@ export function IrisVoiceSection() {
     fetch('/api/iris/spaces')
       .then(async (res) => {
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        return (await res.json()) as { engines?: EngineOption[] };
+        return (await res.json()) as { engines?: EngineOption[]; largeVideo?: { maxBytes?: number } };
       })
       .then((data) => {
         if (cancelled || !Array.isArray(data.engines) || data.engines.length === 0) return;
@@ -449,6 +474,9 @@ export function IrisVoiceSection() {
           (e) => e && typeof e.key === 'string' && Array.isArray(e.voicesEs),
         );
         if (clean.length > 0) setEngines(clean);
+        if (typeof data.largeVideo?.maxBytes === 'number' && data.largeVideo.maxBytes > 0) {
+          setLargeVideoMaxBytes(data.largeVideo.maxBytes);
+        }
       })
       .catch(() => {
         // Static-only serving or server down: the fallback catalog still works
@@ -629,6 +657,9 @@ export function IrisVoiceSection() {
     generationRef.current += 1;
     abortRef.current?.abort();
     abortRef.current = null;
+    videoXhrRef.current?.abort();
+    videoXhrRef.current = null;
+    setVideoUpload(null);
     if (!options?.keepRecognition) {
       recognitionRef.current?.abort();
       recognitionRef.current = null;
@@ -678,10 +709,21 @@ export function IrisVoiceSection() {
           setStatusBoth('error');
           return;
         }
-        if (file.size > rule.maxBytes) {
+        const maxBytes = rule.kind === 'video' ? largeVideoMaxBytes : rule.maxBytes;
+        if (file.size > maxBytes) {
           setErrorMessage(
-            copy.fileTooLarge(file.name, Math.max(1, Math.round(rule.maxBytes / (1024 * 1024)))),
+            copy.fileTooLarge(file.name, Math.max(1, Math.round(maxBytes / (1024 * 1024)))),
           );
+          setStatusBoth('error');
+          return;
+        }
+        const largeVideo = rule.kind === 'video' && file.size > INLINE_VIDEO_MAX_BYTES;
+        if (
+          largeVideo &&
+          (attachmentsRef.current.some((a) => a.largeVideo) ||
+            accepted.some((a) => a.largeVideo))
+        ) {
+          setErrorMessage(copy.oneLargeVideo);
           setStatusBoth('error');
           return;
         }
@@ -690,6 +732,7 @@ export function IrisVoiceSection() {
           file,
           kind: rule.kind,
           mimeType,
+          largeVideo,
           previewUrl:
             rule.kind === 'image' || rule.kind === 'video' ? URL.createObjectURL(file) : null,
         });
@@ -698,7 +741,7 @@ export function IrisVoiceSection() {
       if (statusRef.current === 'error') setStatusBoth('idle');
       setPendingAttachments((prev) => [...prev, ...accepted]);
     },
-    [copy.fileTooLarge, copy.tooManyFiles, copy.unsupportedFile, setStatusBoth],
+    [copy.fileTooLarge, copy.oneLargeVideo, copy.tooManyFiles, copy.unsupportedFile, largeVideoMaxBytes, setStatusBoth],
   );
 
   const removeAttachment = useCallback((id: string) => {
@@ -747,8 +790,10 @@ export function IrisVoiceSection() {
       let sawError = false;
 
       try {
+        const largeVideo = attachmentsToSend.find((a) => a.largeVideo) ?? null;
+        const smallAttachments = attachmentsToSend.filter((a) => !a.largeVideo);
         const attachments = await Promise.all(
-          attachmentsToSend.map(async (attachment) => {
+          smallAttachments.map(async (attachment) => {
             const base = {
               kind: attachment.kind,
               name: attachment.file.name,
@@ -770,44 +815,22 @@ export function IrisVoiceSection() {
             return { ...base, dataBase64: await fileToBase64(attachment.file) };
           }),
         );
-        for (const attachment of attachmentsToSend) {
+        for (const attachment of smallAttachments) {
           if (attachment.previewUrl) URL.revokeObjectURL(attachment.previewUrl);
         }
-
-        const res = await fetch('/api/iris/stream', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            mode: 'chat',
-            prompt,
-            lang,
-            engine: engineKey,
-            voice,
-            history,
-            attachments,
-          }),
-          signal: controller.signal,
-        });
-
-        if (!res.ok || !res.body) {
-          let detail = '';
-          try {
-            const data = (await res.json()) as { error?: string };
-            detail = data.error ?? '';
-          } catch {
-            detail = `HTTP ${res.status}`;
-          }
-          throw Object.assign(new Error(detail), { status: res.status });
-        }
-
-        const reader = res.body.getReader();
-        const decoder = new TextDecoder();
-        let pending = '';
 
         const handleEvent = (event: StreamEvent) => {
           if (generation !== generationRef.current) return;
           switch (event.type) {
+            case 'video-status':
+              if (event.stage === 'processing' || event.stage === 'watching') {
+                setVideoUpload({ percent: 100, stage: event.stage });
+              } else if (event.stage === 'uploading') {
+                setVideoUpload((prev) => ({ percent: prev?.percent ?? 100, stage: 'uploading' }));
+              }
+              break;
             case 'delta':
+              setVideoUpload(null);
               replyText += event.text ?? '';
               setStreamingReply(replyText);
               break;
@@ -860,24 +883,24 @@ export function IrisVoiceSection() {
             }
             case 'error':
               sawError = true;
+              setVideoUpload(null);
               setErrorMessage(friendlyError(event.status, event.error ?? '', lang));
               setStatusBoth('error');
               break;
             case 'done':
+              setVideoUpload(null);
               break;
             default:
               break;
           }
         };
 
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          pending += decoder.decode(value, { stream: true });
-          let newlineIndex = pending.indexOf('\n');
+        const processNdjsonChunk = (state: { pending: string }, chunk: string) => {
+          state.pending += chunk;
+          let newlineIndex = state.pending.indexOf('\n');
           while (newlineIndex >= 0) {
-            const line = pending.slice(0, newlineIndex).trim();
-            pending = pending.slice(newlineIndex + 1);
+            const line = state.pending.slice(0, newlineIndex).trim();
+            state.pending = state.pending.slice(newlineIndex + 1);
             if (line) {
               try {
                 handleEvent(JSON.parse(line) as StreamEvent);
@@ -885,16 +908,125 @@ export function IrisVoiceSection() {
                 // Ignore malformed NDJSON lines.
               }
             }
-            newlineIndex = pending.indexOf('\n');
+            newlineIndex = state.pending.indexOf('\n');
           }
-        }
-        const tail = pending.trim();
-        if (tail) {
+        };
+        const flushNdjson = (state: { pending: string }) => {
+          const tail = state.pending.trim();
+          state.pending = '';
+          if (!tail) return;
           try {
             handleEvent(JSON.parse(tail) as StreamEvent);
           } catch {
             // Ignore malformed trailing data.
           }
+        };
+
+        if (largeVideo) {
+          // Large video: streamed multipart upload with progress (XHR is
+          // the reliable way to observe upload progress), then the same
+          // NDJSON turn while Iris watches it via the Files API.
+          setVideoUpload({ percent: 0, stage: 'uploading' });
+          try {
+            await new Promise<void>((resolve, reject) => {
+              const form = new FormData();
+              form.append('video', largeVideo.file, largeVideo.file.name);
+              form.append('prompt', prompt);
+              form.append('lang', lang);
+              form.append('engine', engineKey);
+              form.append('voice', voice);
+              form.append('history', JSON.stringify(history));
+              form.append('attachments', JSON.stringify(attachments));
+              const xhr = new XMLHttpRequest();
+              videoXhrRef.current = xhr;
+              const state = { pending: '' };
+              let seenChars = 0;
+              const onAbort = () => xhr.abort();
+              controller.signal.addEventListener('abort', onAbort);
+              xhr.open('POST', '/api/iris/video');
+              xhr.upload.onprogress = (event) => {
+                if (event.lengthComputable && event.total > 0) {
+                  setVideoUpload({
+                    percent: Math.min(100, Math.round((event.loaded / event.total) * 100)),
+                    stage: 'uploading',
+                  });
+                }
+              };
+              xhr.onprogress = () => {
+                const text = xhr.responseText.slice(seenChars);
+                seenChars = xhr.responseText.length;
+                if (xhr.status >= 200 && xhr.status < 300) processNdjsonChunk(state, text);
+              };
+              xhr.onload = () => {
+                controller.signal.removeEventListener('abort', onAbort);
+                if (videoXhrRef.current === xhr) videoXhrRef.current = null;
+                if (xhr.status >= 200 && xhr.status < 300) {
+                  const text = xhr.responseText.slice(seenChars);
+                  processNdjsonChunk(state, text);
+                  flushNdjson(state);
+                  resolve();
+                } else {
+                  let detail = '';
+                  try {
+                    detail = (JSON.parse(xhr.responseText) as { error?: string }).error ?? '';
+                  } catch {
+                    detail = `HTTP ${xhr.status}`;
+                  }
+                  reject(Object.assign(new Error(detail), { status: xhr.status }));
+                }
+              };
+              xhr.onerror = () => {
+                controller.signal.removeEventListener('abort', onAbort);
+                if (videoXhrRef.current === xhr) videoXhrRef.current = null;
+                reject(new TypeError('network'));
+              };
+              xhr.onabort = () => {
+                controller.signal.removeEventListener('abort', onAbort);
+                if (videoXhrRef.current === xhr) videoXhrRef.current = null;
+                reject(new DOMException('Aborted', 'AbortError'));
+              };
+              xhr.send(form);
+            });
+          } finally {
+            if (largeVideo.previewUrl) URL.revokeObjectURL(largeVideo.previewUrl);
+            if (generation === generationRef.current) setVideoUpload(null);
+          }
+        } else {
+        const res = await fetch('/api/iris/stream', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            mode: 'chat',
+            prompt,
+            lang,
+            engine: engineKey,
+            voice,
+            history,
+            attachments,
+          }),
+          signal: controller.signal,
+        });
+
+        if (!res.ok || !res.body) {
+          let detail = '';
+          try {
+            const data = (await res.json()) as { error?: string };
+            detail = data.error ?? '';
+          } catch {
+            detail = `HTTP ${res.status}`;
+          }
+          throw Object.assign(new Error(detail), { status: res.status });
+        }
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        const state = { pending: '' };
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          processNdjsonChunk(state, decoder.decode(value, { stream: true }));
+        }
+        flushNdjson(state);
         }
       } catch (err) {
         if (generation !== generationRef.current) return;
@@ -1612,7 +1744,36 @@ export function IrisVoiceSection() {
               </div>
             )}
 
-            {status === 'thinking' && !streamingReply && (
+            {videoUpload && (
+              <div aria-live="polite" className="max-w-[85%]">
+                <p className="flex items-center gap-2 text-sm text-white/60">
+                  <LoaderCircle className="h-4 w-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+                  {videoUpload.stage === 'uploading'
+                    ? copy.uploadingVideo(videoUpload.percent)
+                    : videoUpload.stage === 'processing'
+                      ? copy.processingVideo
+                      : copy.watchingVideo}
+                </p>
+                <div
+                  role="progressbar"
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={videoUpload.percent}
+                  aria-label={copy.uploadingVideo(videoUpload.percent)}
+                  className="mt-2 h-1.5 w-56 max-w-full overflow-hidden rounded-full bg-white/10"
+                >
+                  <div
+                    className="h-full rounded-full transition-[width] duration-300"
+                    style={{
+                      width: `${videoUpload.percent}%`,
+                      background: 'linear-gradient(137deg, #FF3D77 0%, #FF9D3C 100%)',
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+
+            {status === 'thinking' && !streamingReply && !videoUpload && (
               <p className="flex items-center gap-2 text-sm text-white/50">
                 <LoaderCircle className="h-4 w-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />
                 {copy.status.thinking}
@@ -1772,6 +1933,11 @@ export function IrisVoiceSection() {
                     <p className="truncate px-2 py-1.5 text-[11px] text-white/65" title={attachment.file.name}>
                       {attachment.file.name}
                     </p>
+                    {attachment.largeVideo && (
+                      <p className="px-2 pb-1.5 text-[10px] font-medium uppercase tracking-wide text-fuchsia-200/80">
+                        {copy.largeVideoBadge}
+                      </p>
+                    )}
                     <button
                       type="button"
                       onClick={() => removeAttachment(attachment.id)}

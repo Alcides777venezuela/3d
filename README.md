@@ -105,7 +105,8 @@ Hasta 3 archivos por mensaje, validados en cliente y servidor:
 | Tipo | Formatos | Tamaño máximo |
 | --- | --- | --- |
 | Imagen | PNG, JPEG, WebP, GIF | 4 MB |
-| Video | MP4, WebM, MOV | 14 MB |
+| Video corto | MP4, WebM, MOV | 14 MB (inline) |
+| Video grande | MP4, WebM, MOV | 100 MB por defecto (Files API) |
 | Documento | PDF | 12 MB |
 | Texto | .txt, .md (se extrae en el cliente) | 2 MB |
 
@@ -117,15 +118,22 @@ proveedor. El texto extraído se incluye en el contexto; si el documento es
 muy largo, Iris recibe un **extracto transparente** (inicio y final, hasta
 48.000 caracteres) marcado como extracto, y sabe que no lo leyó completo.
 
-**Video más grande / Files API (diseño, aún no implementado):** subir
-videos de decenas de MB por base64 en JSON no es limpio ni seguro sin
-probarlo con una clave real. El paso correcto es un endpoint de subida
-multipart en streaming a un archivo temporal, subirlo con la Files API de
-Gemini (`ai.files.upload`), esperar a que el archivo esté `ACTIVE` con
-timeout, referenciar su URI en la conversación y borrarlo después
-(`ai.files.delete`), con límites claros de tamaño/duración y errores en
-español. Hasta implementarlo y probarlo en vivo, Iris **no** finge soportar
-videos grandes: el límite real hoy es 14 MB inline.
+**Video grande / Files API:** un video de más de 14 MB (uno por turno,
+hasta 100 MB por defecto, ajustable con `IRIS_LARGE_VIDEO_MAX_MB`) ya no
+viaja como base64 en JSON: el navegador lo sube en streaming por
+multipart a `POST /api/iris/video` con barra de progreso, el servidor lo
+guarda en un archivo temporal local fuera de git (`data/uploads/`),
+lo sube con la Files API de Gemini (`ai.files.upload`), espera a que esté
+`ACTIVE` con timeout y sondeo acotado, lo referencia por URI en el mismo
+turno de conversación («Iris está mirando tu video…») y al terminar borra
+el archivo remoto (`ai.files.delete`) y el temporal local, también en
+error o interrupción. Sin `GEMINI_API_KEY` el endpoint valida tipo y
+tamaño, **no guarda nada** y responde un 503 claro en español. Los
+errores de tipo (400), tamaño (413) y proveedor son en español y nunca
+filtran la clave ni rutas locales. Falta probarlo en vivo con una clave
+real: la subida, la espera `ACTIVE` y el borrado remoto están
+implementados contra la API del SDK instalado, pero aún no verificados
+de extremo a extremo.
 
 ## Presencia viva: escucha continua y cámara
 

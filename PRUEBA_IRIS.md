@@ -83,6 +83,11 @@ demasiado tras tu silencio? ¿Se interrumpió sola alguna vez con su propio eco
 - [ ] Adjunta un **texto largo** (varias páginas en .txt/.md) y pregúntale
       si lo leyó completo: debe ser honesta si solo recibió un extracto.
 - [ ] Adjunta un **video corto** (menos de 14 MB) y pídele su apreciación.
+- [ ] Adjunta un **video grande** (más de 14 MB y hasta 100 MB): debes ver
+      «Subiendo tu video… %», luego «Iris está mirando tu video…» y su
+      apreciación hablada. Solo se permite un video grande por turno.
+- [ ] (Opcional, sin clave en `.env`) Adjunta un video grande: Iris debe
+      responder que todavía no está configurada, sin fingir que lo vio.
 
 **Anota:** ¿mencionó algo concreto de lo que le mostraste, o habló en
 genérico? ¿Inventó algo que no estaba? ¿La apreciación se sintió cálida?

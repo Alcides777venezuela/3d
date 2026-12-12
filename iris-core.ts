@@ -318,8 +318,8 @@ export const ATTACHMENT_MIME_KINDS: Record<string, AttachmentKind> = {
 // Inline (base64-in-JSON) limits, deliberately conservative for cost,
 // memory and latency even though Gemini itself accepts more: the browser
 // sends base64 through our JSON body, so every extra MB is paid three
-// times (upload, server memory, provider request). Larger video belongs
-// to a future multipart + Files API phase (see README), not to bigger JSON.
+// times (upload, server memory, provider request). Larger video uses the
+// dedicated multipart + Gemini Files API route below, not bigger JSON.
 export const ATTACHMENT_MAX_BYTES: Record<AttachmentKind, number> = {
   image: 4 * 1024 * 1024,
   video: 14 * 1024 * 1024,
@@ -440,6 +440,113 @@ export function parseAttachments(raw: unknown): { attachments: IrisAttachment[];
   }
 
   return { attachments };
+}
+
+// --- Large video (multipart + Gemini Files API) ------------------------------
+// Videos above the inline limit travel as a streamed multipart upload to a
+// temporary local file, then to the Gemini Files API, and are deleted on
+// both sides after Iris appreciates them. Nothing here touches the network
+// or filesystem: validation and state parsing stay pure and offline-testable.
+
+export const LARGE_VIDEO_MIME_TYPES: Record<string, string> = {
+  "video/mp4": ".mp4",
+  "video/webm": ".webm",
+  "video/quicktime": ".mov",
+};
+const LARGE_VIDEO_EXTENSION_MIME: Record<string, string> = {
+  ".mp4": "video/mp4",
+  ".webm": "video/webm",
+  ".mov": "video/quicktime",
+};
+export const LARGE_VIDEO_DEFAULT_MAX_MB = 100;
+export const LARGE_VIDEO_MAX_MB_LIMIT = 2048;
+
+/** IRIS_LARGE_VIDEO_MAX_MB, clamped to a sane range. */
+export function largeVideoMaxBytes(rawMb: string | undefined): number {
+  return (
+    parseEnvInt(rawMb, LARGE_VIDEO_DEFAULT_MAX_MB, 1, LARGE_VIDEO_MAX_MB_LIMIT) *
+    1024 *
+    1024
+  );
+}
+
+/** True when a video must take the multipart route instead of inline JSON. */
+export function shouldUseLargeVideoRoute(sizeBytes: number): boolean {
+  return sizeBytes > ATTACHMENT_MAX_BYTES.video;
+}
+
+export interface LargeVideoValidation {
+  ok: boolean;
+  /** Normalized MIME type when ok. */
+  mimeType?: string;
+  /** Safe file extension for the temporary file when ok. */
+  extension?: string;
+  status?: number;
+  /** Public Spanish error when not ok. */
+  error?: string;
+}
+
+/**
+ * Validate a large-video upload before/without storing it. The declared
+ * MIME type wins; a missing or generic type falls back to the file
+ * extension (some browsers send .mov as octet-stream). Size is checked
+ * when known; the server also enforces it while streaming.
+ */
+export function validateLargeVideoUpload(input: {
+  mimeType?: string;
+  filename?: string;
+  sizeBytes?: number;
+  maxBytes: number;
+}): LargeVideoValidation {
+  const declared = (input.mimeType ?? "").toLowerCase().split(";")[0].trim();
+  const filename = (input.filename ?? "").toLowerCase();
+  const extension = Object.keys(LARGE_VIDEO_EXTENSION_MIME).find((ext) =>
+    filename.endsWith(ext)
+  );
+  const mimeType =
+    declared in LARGE_VIDEO_MIME_TYPES
+      ? declared
+      : (declared === "" || declared === "application/octet-stream") && extension
+        ? LARGE_VIDEO_EXTENSION_MIME[extension]
+        : "";
+  if (!mimeType) {
+    return {
+      ok: false,
+      status: 400,
+      error: "Ese video no está soportado. Usa un video MP4, WebM o MOV.",
+    };
+  }
+  if (typeof input.sizeBytes === "number") {
+    if (!Number.isFinite(input.sizeBytes) || input.sizeBytes <= 0) {
+      return { ok: false, status: 400, error: "El video llegó vacío. Inténtalo de nuevo." };
+    }
+    if (input.sizeBytes > input.maxBytes) {
+      const maxMb = Math.round(input.maxBytes / (1024 * 1024));
+      return {
+        ok: false,
+        status: 413,
+        error: `Ese video es demasiado grande para Iris (máximo ${maxMb} MB). Recórtalo o comprímelo e inténtalo de nuevo.`,
+      };
+    }
+  }
+  return { ok: true, mimeType, extension: LARGE_VIDEO_MIME_TYPES[mimeType] };
+}
+
+export type GeminiFilePhase = "active" | "processing" | "failed" | "unknown";
+
+/** Classify a Gemini Files API state string for bounded polling. */
+export function classifyGeminiFileState(state: string | undefined): GeminiFilePhase {
+  switch ((state ?? "").toUpperCase()) {
+    case "ACTIVE":
+      return "active";
+    case "PROCESSING":
+    case "STATE_UNSPECIFIED":
+      return "processing";
+    case "FAILED":
+      return "failed";
+    default:
+      return "unknown";
+  }
 }
 
 // --- Rate limiting -----------------------------------------------------------

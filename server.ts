@@ -1,27 +1,34 @@
 import "dotenv/config";
 import express, { type Request, type Response } from "express";
+import Busboy from "busboy";
+import crypto from "crypto";
 import fs from "fs";
 import path from "path";
+import { pipeline } from "stream/promises";
 import { fileURLToPath } from "url";
-import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
+import { GoogleGenAI, ThinkingLevel, Type, createPartFromUri } from "@google/genai";
 import {
+  ATTACHMENT_MAX_BYTES,
   IRIS_FALLBACK_VOICE,
   IRIS_PRIMARY_ENGINE,
   IRIS_PRIMARY_VOICE,
   IRIS_SOUL_FALLBACK,
   RateLimiter,
+  classifyGeminiFileState,
   extractMemoryCandidates,
   isAllowedOrigin,
   isGeminiKeyConfigured,
   isLoopbackIp,
   isSensitiveMemory,
   isSmartMemoryEnabled,
+  largeVideoMaxBytes,
   normalizeForCompare,
   parseAttachments,
   parseEnvInt,
   parseIrisSoulPrompt,
   sanitizeText,
   shouldRunSmartMemory,
+  validateLargeVideoUpload,
   validateSmartMemoryProposals,
   summarizeMetrics,
   toPublicError,
@@ -80,6 +87,29 @@ const SMART_MEMORY_TIMEOUT_MS = parseEnvInt(
 );
 const METRICS_FILE =
   process.env.IRIS_METRICS_FILE || path.join(APP_ROOT, "data", "iris-metrics.jsonl");
+// Large video: streamed multipart to a temporary local file (git-ignored
+// data/), then to the Gemini Files API, deleted on both sides after use.
+const LARGE_VIDEO_MAX_BYTES = largeVideoMaxBytes(process.env.IRIS_LARGE_VIDEO_MAX_MB);
+const LARGE_VIDEO_UPLOAD_TIMEOUT_MS = parseEnvInt(
+  process.env.IRIS_LARGE_VIDEO_UPLOAD_TIMEOUT_MS,
+  300_000,
+  10_000,
+  1_800_000
+);
+const FILES_POLL_TIMEOUT_MS = parseEnvInt(
+  process.env.IRIS_FILES_POLL_TIMEOUT_MS,
+  120_000,
+  5_000,
+  600_000
+);
+const FILES_POLL_INTERVAL_MS = parseEnvInt(
+  process.env.IRIS_FILES_POLL_INTERVAL_MS,
+  2_000,
+  250,
+  30_000
+);
+const UPLOAD_TMP_DIR =
+  process.env.IRIS_UPLOAD_TMP_DIR || path.join(APP_ROOT, "data", "uploads");
 
 interface CachedVoiceEntry {
   buffer: Buffer;
@@ -881,6 +911,101 @@ function readMetricEvents(limit = 1000): IrisMetricEvent[] {
   }
 }
 
+// --- Large video: temporary files + Gemini Files API -------------------------
+// The video is streamed to a git-ignored temporary file, uploaded to the
+// Gemini Files API, used for one appreciation turn, and deleted remotely
+// and locally in a finally block — including on error, timeout or client
+// disconnect. Errors are public Spanish messages; paths and keys never leak.
+
+function removeTempFile(file: string | null): void {
+  if (!file) return;
+  try {
+    fs.rmSync(file, { force: true });
+  } catch {
+    // Cleanup is best-effort; the stale sweep below retries later.
+  }
+}
+
+/** Remove abandoned iris-video-* temporaries older than an hour. */
+function sweepStaleUploads(): void {
+  try {
+    const cutoff = Date.now() - 60 * 60 * 1000;
+    for (const entry of fs.readdirSync(UPLOAD_TMP_DIR)) {
+      if (!entry.startsWith("iris-video-")) continue;
+      const candidate = path.join(UPLOAD_TMP_DIR, entry);
+      try {
+        if (fs.statSync(candidate).mtimeMs < cutoff) removeTempFile(candidate);
+      } catch {
+        // Vanished meanwhile: fine.
+      }
+    }
+  } catch {
+    // Upload dir does not exist yet: nothing to sweep.
+  }
+}
+
+interface RemoteVideoFile {
+  name: string;
+  uri: string;
+  mimeType: string;
+}
+
+async function uploadVideoToGeminiFiles(
+  tempFile: string,
+  mimeType: string,
+  displayName: string,
+  onStage: (stage: "uploading" | "processing") => void
+): Promise<RemoteVideoFile> {
+  const ai = getAiClient();
+  onStage("uploading");
+  let uploaded = await ai.files.upload({
+    file: tempFile,
+    config: {
+      mimeType,
+      displayName: sanitizeText(displayName, 120) || "video",
+      httpOptions: { timeout: LARGE_VIDEO_UPLOAD_TIMEOUT_MS },
+      abortSignal: AbortSignal.timeout(LARGE_VIDEO_UPLOAD_TIMEOUT_MS),
+    },
+  });
+  const name = uploaded.name ?? "";
+  if (!name || !uploaded.uri) {
+    throw new Error("Gemini Files upload returned no file reference.");
+  }
+  const deadline = Date.now() + FILES_POLL_TIMEOUT_MS;
+  while (classifyGeminiFileState(uploaded.state) === "processing") {
+    if (Date.now() >= deadline) {
+      await deleteGeminiFileQuietly(name);
+      throw new Error("Gemini Files processing timed out.");
+    }
+    onStage("processing");
+    await new Promise((resolve) => setTimeout(resolve, FILES_POLL_INTERVAL_MS));
+    uploaded = await ai.files.get({
+      name,
+      config: { abortSignal: AbortSignal.timeout(EXTERNAL_TIMEOUT_MS) },
+    });
+  }
+  if (classifyGeminiFileState(uploaded.state) !== "active" || !uploaded.uri) {
+    await deleteGeminiFileQuietly(name);
+    throw new Error("Gemini Files processing failed.");
+  }
+  return { name, uri: uploaded.uri, mimeType: uploaded.mimeType || mimeType };
+}
+
+async function deleteGeminiFileQuietly(name: string): Promise<void> {
+  if (!name) return;
+  try {
+    const ai = getAiClient();
+    await ai.files.delete({
+      name,
+      config: { abortSignal: AbortSignal.timeout(EXTERNAL_TIMEOUT_MS) },
+    });
+  } catch {
+    // Best-effort: Gemini expires uploaded files on its own; a failed
+    // delete must never break the conversation or leak details.
+    console.info("Iris large-video remote cleanup did not confirm.");
+  }
+}
+
 async function startServer(): Promise<void> {
   const app = express();
   app.disable("x-powered-by");
@@ -916,10 +1041,21 @@ async function startServer(): Promise<void> {
     next();
   });
 
-  // API requests from a browser must be same-origin, and POSTs must be JSON.
+  sweepStaleUploads();
+
+  // API requests from a browser must be same-origin, and POSTs must be JSON
+  // — except the large-video upload, which is streamed multipart.
   app.use("/api/iris", (req: Request, res: Response, next) => {
     if (!isAllowedOrigin(req.headers.origin, req.headers.host)) {
       res.status(403).json({ error: "Origen no permitido." });
+      return;
+    }
+    if (req.method === "POST" && req.path === "/video") {
+      if (!req.is("multipart/form-data")) {
+        res.status(415).json({ error: "Se esperaba la subida del video en formato multipart." });
+        return;
+      }
+      next();
       return;
     }
     if (req.method === "POST" && !req.is("application/json")) {
@@ -1022,6 +1158,11 @@ async function startServer(): Promise<void> {
         available: METRICS_ENABLED && localFileAvailable(METRICS_FILE),
         localOnly: !ALLOW_REMOTE_MEMORY,
       },
+      largeVideo: {
+        available: geminiConfigured,
+        inlineMaxBytes: ATTACHMENT_MAX_BYTES.video,
+        maxBytes: LARGE_VIDEO_MAX_BYTES,
+      },
       checklist: "PRUEBA_IRIS.md",
       message: geminiConfigured
         ? "Iris está lista para conversar."
@@ -1105,6 +1246,10 @@ async function startServer(): Promise<void> {
 
     const payload = {
       source: "https://huggingface.co/spaces?category=speech-synthesis",
+      largeVideo: {
+        inlineMaxBytes: ATTACHMENT_MAX_BYTES.video,
+        maxBytes: LARGE_VIDEO_MAX_BYTES,
+      },
       primaryVoice: {
         engine: IRIS_PRIMARY_ENGINE,
         voices: IRIS_PRIMARY_VOICE,
@@ -1378,16 +1523,29 @@ async function startServer(): Promise<void> {
     }
   });
 
-  // Single-roundtrip ReadableStream NDJSON endpoint (streaming thought tokens + progressive audio/PCM)
-  app.post("/api/iris/stream", conversationRateLimit, async (req: Request, res: Response) => {
-    res.setHeader("Content-Type", "application/x-ndjson; charset=utf-8");
-    res.setHeader("Cache-Control", "no-store, no-transform");
-    res.setHeader("X-Accel-Buffering", "no");
-    res.flushHeaders?.();
+  // Single-roundtrip ReadableStream NDJSON turn (streaming thought tokens +
+  // progressive audio/PCM). The large-video route reuses this exact turn
+  // with a Gemini Files API part instead of inline base64.
+  interface PreparedStreamTurn {
+    body: Record<string, unknown>;
+    endpoint: string;
+    remoteVideo?: RemoteVideoFile & { bytes: number; displayName: string };
+  }
+  const handleStreamTurn = async (
+    req: Request,
+    res: Response,
+    prepared?: PreparedStreamTurn
+  ): Promise<void> => {
+    if (!res.headersSent) {
+      res.setHeader("Content-Type", "application/x-ndjson; charset=utf-8");
+      res.setHeader("Cache-Control", "no-store, no-transform");
+      res.setHeader("X-Accel-Buffering", "no");
+      res.flushHeaders?.();
+    }
 
     const startedAt = Date.now();
     const metric: Omit<IrisMetricEvent, "at"> = {
-      endpoint: "/api/iris/stream",
+      endpoint: prepared?.endpoint ?? "/api/iris/stream",
       status: 200,
       durationMs: 0,
     };
@@ -1415,13 +1573,13 @@ async function startServer(): Promise<void> {
         metric.status = payload.status;
         metric.errorCode ??= "stream_error";
       }
-      if (!res.writableEnded) {
+      if (!res.writableEnded && !res.destroyed) {
         res.write(JSON.stringify(payload) + "\n");
       }
     };
 
     try {
-      const body = (req.body ?? {}) as {
+      const body = (prepared?.body ?? req.body ?? {}) as {
         mode?: unknown;
         prompt?: unknown;
         lang?: unknown;
@@ -1445,7 +1603,7 @@ async function startServer(): Promise<void> {
         res.end();
         return;
       }
-      const hasAttachments = attachments.length > 0;
+      const hasAttachments = attachments.length > 0 || Boolean(prepared?.remoteVideo);
       const userPrompt =
         sanitizeText(body.prompt, 400) ||
         (hasAttachments
@@ -1460,8 +1618,10 @@ async function startServer(): Promise<void> {
       const requestedVoice = typeof body.voice === "string" ? body.voice.trim() : "";
       metric.engine = requestedEngine;
       requestedEngineForMetric = requestedEngine;
-      metric.attachmentCount = attachments.length;
-      metric.attachmentBytes = attachments.reduce((sum, a) => sum + a.bytes, 0);
+      metric.attachmentCount = attachments.length + (prepared?.remoteVideo ? 1 : 0);
+      metric.attachmentBytes =
+        attachments.reduce((sum, a) => sum + a.bytes, 0) +
+        (prepared?.remoteVideo?.bytes ?? 0);
 
       if (mode === "chat" && !userPrompt) {
         writeEvent({ type: "error", status: 400, error: "Escribe o di un mensaje para Iris." });
@@ -1526,8 +1686,20 @@ async function startServer(): Promise<void> {
           ? `idle=${idleSeconds}s, cursor=${pointerActive}, n=${interactionCount}. Reciente: ${historyItems.join(" | ") || "inicio"}. Di algo espontáneo y distinto.`
           : `Reciente: ${historyItems.join(" | ") || "inicio"}. Usuario: "${userPrompt}"`;
 
-      // Multimodal parts: inline files for Gemini vision + extracted text.
+      // Multimodal parts: large video via Files API URI, inline files for
+      // Gemini vision + extracted text.
       const attachmentParts: Array<Record<string, unknown>> = [];
+      if (prepared?.remoteVideo) {
+        attachmentParts.push({
+          text: `Video grande adjunto "${prepared.remoteVideo.displayName}" (subido temporalmente para que lo aprecies; se borrará al terminar):`,
+        });
+        attachmentParts.push(
+          createPartFromUri(
+            prepared.remoteVideo.uri,
+            prepared.remoteVideo.mimeType
+          ) as unknown as Record<string, unknown>
+        );
+      }
       for (const attachment of attachments) {
         if (attachment.text) {
           attachmentParts.push({
@@ -1785,6 +1957,301 @@ async function startServer(): Promise<void> {
       metric.errorCode = publicError.code;
       writeEvent({ type: "error", status: publicError.status, error: publicError.message });
       res.end();
+    }
+  };
+
+  app.post("/api/iris/stream", conversationRateLimit, async (req: Request, res: Response) => {
+    await handleStreamTurn(req, res);
+  });
+
+  // Large video: streamed multipart upload -> temporary local file ->
+  // Gemini Files API -> one appreciation turn -> delete remote + local.
+  // Without a Gemini key nothing is stored: the upload is drained and
+  // discarded while type/size are still validated, then a clear 503.
+  app.post("/api/iris/video", conversationRateLimit, async (req: Request, res: Response) => {
+    const startedAt = Date.now();
+    const geminiConfigured = isGeminiKeyConfigured(process.env.GEMINI_API_KEY);
+    const fields: Record<string, string> = {};
+    let tempFile: string | null = null;
+    let remoteName = "";
+    let videoMimeType = "";
+    let videoDisplayName = "video";
+    let videoBytes = 0;
+    let fileSeen = false;
+    let uploadError: { status: number; error: string } | null = null;
+    let turnStarted = false;
+
+    const failBeforeTurn = (status: number, error: string) => {
+      recordMetric({
+        endpoint: "/api/iris/video",
+        status,
+        durationMs: Date.now() - startedAt,
+        attachmentCount: fileSeen ? 1 : 0,
+        attachmentBytes: videoBytes,
+        errorCode: status === 503 ? "not_configured" : "large_video_rejected",
+      });
+      if (!res.headersSent && !res.destroyed) res.status(status).json({ error });
+    };
+
+    try {
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        let fileWrite: Promise<void> | null = null;
+        const done = (err?: Error) => {
+          if (settled) return;
+          settled = true;
+          if (err) reject(err);
+          else resolve();
+        };
+        let bb: ReturnType<typeof Busboy>;
+        try {
+          bb = Busboy({
+            headers: req.headers,
+            limits: {
+              files: 1,
+              fields: 12,
+              fieldSize: 512 * 1024,
+              fileSize: LARGE_VIDEO_MAX_BYTES,
+              parts: 16,
+            },
+          });
+        } catch {
+          uploadError = { status: 400, error: "La subida del video no es válida." };
+          req.resume();
+          req.on("end", () => done());
+          req.on("error", () => done());
+          return;
+        }
+
+        bb.on("field", (name, value, info) => {
+          if (info.valueTruncated) {
+            uploadError ??= { status: 400, error: "Un dato de la subida es demasiado largo." };
+            return;
+          }
+          if (["prompt", "lang", "engine", "voice", "history", "attachments"].includes(name)) {
+            fields[name] = value;
+          }
+        });
+        bb.on("file", (name, file, info) => {
+          if (name !== "video" || fileSeen) {
+            uploadError ??= { status: 400, error: "Sube un solo video grande por turno." };
+            file.resume();
+            return;
+          }
+          fileSeen = true;
+          const validation = validateLargeVideoUpload({
+            mimeType: info.mimeType,
+            filename: info.filename,
+            maxBytes: LARGE_VIDEO_MAX_BYTES,
+          });
+          if (!validation.ok || !validation.mimeType || !validation.extension) {
+            uploadError = {
+              status: validation.status ?? 400,
+              error: validation.error ?? "Ese video no está soportado.",
+            };
+            file.on("data", (chunk: Buffer) => {
+              videoBytes += chunk.length;
+            });
+            file.resume();
+            return;
+          }
+          videoMimeType = validation.mimeType;
+          videoDisplayName = sanitizeText(info.filename, 120) || "video";
+          let truncated = false;
+          file.on("limit", () => {
+            truncated = true;
+          });
+          file.on("data", (chunk: Buffer) => {
+            videoBytes += chunk.length;
+          });
+          if (!geminiConfigured) {
+            // Drain and discard: validate type/size, store nothing.
+            file.resume();
+            file.on("end", () => {
+              if (truncated) {
+                const sizeCheck = validateLargeVideoUpload({
+                  mimeType: videoMimeType,
+                  filename: videoDisplayName,
+                  sizeBytes: LARGE_VIDEO_MAX_BYTES + 1,
+                  maxBytes: LARGE_VIDEO_MAX_BYTES,
+                });
+                uploadError ??= {
+                  status: sizeCheck.status ?? 413,
+                  error: sizeCheck.error ?? "Ese video es demasiado grande para Iris.",
+                };
+              }
+            });
+            return;
+          }
+          fs.mkdirSync(UPLOAD_TMP_DIR, { recursive: true });
+          tempFile = path.join(
+            UPLOAD_TMP_DIR,
+            `iris-video-${Date.now()}-${crypto.randomUUID()}${validation.extension}`
+          );
+          const writeStream = fs.createWriteStream(tempFile, { flags: "wx" });
+          fileWrite = pipeline(file, writeStream).then(() => {
+            if (truncated) {
+              const sizeCheck = validateLargeVideoUpload({
+                mimeType: videoMimeType,
+                filename: videoDisplayName,
+                sizeBytes: LARGE_VIDEO_MAX_BYTES + 1,
+                maxBytes: LARGE_VIDEO_MAX_BYTES,
+              });
+              uploadError ??= {
+                status: sizeCheck.status ?? 413,
+                error: sizeCheck.error ?? "Ese video es demasiado grande para Iris.",
+              };
+            }
+          });
+          fileWrite.catch(() => {
+            uploadError ??= {
+              status: 500,
+              error: "Iris no pudo guardar temporalmente tu video. Inténtalo de nuevo.",
+            };
+          });
+        });
+        bb.on("filesLimit", () => {
+          uploadError ??= { status: 400, error: "Sube un solo video grande por turno." };
+        });
+        bb.on("fieldsLimit", () => {
+          uploadError ??= { status: 400, error: "La subida trae demasiados datos." };
+        });
+        bb.on("partsLimit", () => {
+          uploadError ??= { status: 400, error: "La subida trae demasiadas partes." };
+        });
+        bb.on("error", () => {
+          uploadError ??= { status: 400, error: "La subida del video no es válida." };
+          done();
+        });
+        bb.on("finish", () => {
+          void Promise.resolve(fileWrite).then(
+            () => done(),
+            () => done()
+          );
+        });
+        req.on("close", () => {
+          if (!req.complete && !settled) {
+            bb.destroy();
+            done(new Error("client_aborted"));
+          }
+        });
+        req.pipe(bb);
+      });
+
+      const finalUploadError = uploadError as { status: number; error: string } | null;
+      if (finalUploadError) {
+        failBeforeTurn(finalUploadError.status, finalUploadError.error);
+        return;
+      }
+      if (!fileSeen) {
+        failBeforeTurn(400, "Falta el video. Adjunta un video MP4, WebM o MOV.");
+        return;
+      }
+      const sizeCheck = validateLargeVideoUpload({
+        mimeType: videoMimeType,
+        filename: videoDisplayName,
+        sizeBytes: videoBytes,
+        maxBytes: LARGE_VIDEO_MAX_BYTES,
+      });
+      if (!sizeCheck.ok) {
+        failBeforeTurn(sizeCheck.status ?? 400, sizeCheck.error ?? "Ese video no es válido.");
+        return;
+      }
+      if (!geminiConfigured || !tempFile) {
+        failBeforeTurn(
+          503,
+          "Iris todavía no está configurada en el servidor. Revisa la clave de Gemini en el archivo .env."
+        );
+        return;
+      }
+
+      let history: unknown = [];
+      let attachments: unknown = [];
+      try {
+        history = fields.history ? JSON.parse(fields.history) : [];
+        attachments = fields.attachments ? JSON.parse(fields.attachments) : [];
+      } catch {
+        failBeforeTurn(400, "Un dato de la subida no es válido.");
+        return;
+      }
+      const { error: attachmentError } = parseAttachments(attachments);
+      if (attachmentError) {
+        failBeforeTurn(400, `Adjunto no válido: ${attachmentError}`);
+        return;
+      }
+
+      // From here the response is the same NDJSON turn as /api/iris/stream,
+      // preceded by video-status events while Gemini ingests the file.
+      res.setHeader("Content-Type", "application/x-ndjson; charset=utf-8");
+      res.setHeader("Cache-Control", "no-store, no-transform");
+      res.setHeader("X-Accel-Buffering", "no");
+      res.flushHeaders?.();
+      let lastStage = "";
+      const writeStage = (stage: "uploading" | "processing" | "watching") => {
+        if (stage === lastStage || res.writableEnded || res.destroyed) return;
+        lastStage = stage;
+        res.write(JSON.stringify({ type: "video-status", stage }) + "\n");
+      };
+
+      const remote = await uploadVideoToGeminiFiles(
+        tempFile,
+        videoMimeType,
+        videoDisplayName,
+        writeStage
+      );
+      remoteName = remote.name;
+      removeTempFile(tempFile);
+      tempFile = null;
+      writeStage("watching");
+      turnStarted = true;
+      await handleStreamTurn(req, res, {
+        endpoint: "/api/iris/video",
+        body: {
+          mode: "chat",
+          prompt: fields.prompt ?? "",
+          lang: fields.lang ?? "es",
+          engine: fields.engine ?? IRIS_PRIMARY_ENGINE,
+          voice: fields.voice ?? "",
+          history,
+          attachments,
+        },
+        remoteVideo: { ...remote, bytes: videoBytes, displayName: videoDisplayName },
+      });
+    } catch (err: unknown) {
+      const aborted =
+        err instanceof Error && err.message === "client_aborted";
+      if (!aborted && !turnStarted) {
+        const publicError = toPublicError(
+          err,
+          "Iris no pudo mirar ese video. Inténtalo de nuevo con un video más corto."
+        );
+        console.error(`Iris large-video error (${publicError.code}).`);
+        if (res.headersSent) {
+          if (!res.writableEnded && !res.destroyed) {
+            res.write(
+              JSON.stringify({
+                type: "error",
+                status: publicError.status,
+                error: publicError.message,
+              }) + "\n"
+            );
+            res.end();
+          }
+          recordMetric({
+            endpoint: "/api/iris/video",
+            status: publicError.status,
+            durationMs: Date.now() - startedAt,
+            attachmentCount: fileSeen ? 1 : 0,
+            attachmentBytes: videoBytes,
+            errorCode: publicError.code,
+          });
+        } else {
+          failBeforeTurn(publicError.status, publicError.message);
+        }
+      }
+    } finally {
+      removeTempFile(tempFile);
+      if (remoteName) await deleteGeminiFileQuietly(remoteName);
     }
   });
 
