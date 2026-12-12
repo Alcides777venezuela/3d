@@ -14,6 +14,7 @@ import { CoreFeaturesSection } from './components/CoreFeaturesSection';
 import { BloomSection } from './components/BloomSection';
 import { BespokeArchitectureSection } from './components/BespokeArchitectureSection';
 import { HeroSection } from './components/HeroSection';
+import { IrisVoiceSection } from './components/IrisVoiceSection';
 
 const FEATURES = [
   {
@@ -45,6 +46,7 @@ const FEATURES = [
 export default function App() {
   return (
     <>
+      <IrisVoiceSection />
       <section
         aria-label="Core workspace features"
         className="min-h-screen bg-[#0A0A0B] flex flex-col items-center justify-center p-6 md:p-12 font-sans"

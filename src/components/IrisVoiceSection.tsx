@@ -1,0 +1,1154 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  FileText,
+  Film,
+  Image as ImageIcon,
+  LoaderCircle,
+  Mic,
+  Paperclip,
+  Send,
+  Square,
+  Volume2,
+  Waves,
+  X,
+} from 'lucide-react';
+
+/**
+ * Iris voice experience.
+ *
+ * Talks to the existing backend contract in server.ts:
+ *  - GET  /api/iris/spaces  -> { engines: [{ key, label, voicesEs, voicesEn }] }
+ *  - POST /api/iris/stream  -> NDJSON events:
+ *      { type: 'delta', text }
+ *      { type: 'thought', reply, mood, gesture, gazeX, gazeY }
+ *      { type: 'pcm', sampleRate: 16000, engine, dataBase64 }   // raw PCM16LE mono
+ *      { type: 'audio', engine, mime, dataBase64 }              // encoded audio file
+ *      { type: 'done' }
+ *      { type: 'error', status, error }
+ */
+
+type Lang = 'es' | 'en';
+type VoiceStatus = 'idle' | 'listening' | 'thinking' | 'speaking' | 'error';
+
+interface EngineOption {
+  key: string;
+  label: string;
+  voicesEs: string[];
+  voicesEn: string[];
+}
+
+interface ChatMessage {
+  role: 'user' | 'iris';
+  text: string;
+}
+
+type AttachmentKind = 'image' | 'video' | 'document';
+
+interface PendingAttachment {
+  id: string;
+  file: File;
+  kind: AttachmentKind;
+  mimeType: string;
+  previewUrl: string | null;
+}
+
+const ATTACHMENT_RULES: Record<string, { kind: AttachmentKind; maxBytes: number }> = {
+  'image/png': { kind: 'image', maxBytes: 4 * 1024 * 1024 },
+  'image/jpeg': { kind: 'image', maxBytes: 4 * 1024 * 1024 },
+  'image/webp': { kind: 'image', maxBytes: 4 * 1024 * 1024 },
+  'image/gif': { kind: 'image', maxBytes: 4 * 1024 * 1024 },
+  'video/mp4': { kind: 'video', maxBytes: 10 * 1024 * 1024 },
+  'video/webm': { kind: 'video', maxBytes: 10 * 1024 * 1024 },
+  'video/quicktime': { kind: 'video', maxBytes: 10 * 1024 * 1024 },
+  'application/pdf': { kind: 'document', maxBytes: 8 * 1024 * 1024 },
+  'text/plain': { kind: 'document', maxBytes: 512 * 1024 },
+  'text/markdown': { kind: 'document', maxBytes: 512 * 1024 },
+};
+const MAX_ATTACHMENTS = 3;
+
+function mimeForFile(file: File): string {
+  if (file.type) return file.type.toLowerCase();
+  const lower = file.name.toLowerCase();
+  if (lower.endsWith('.md')) return 'text/markdown';
+  if (lower.endsWith('.txt')) return 'text/plain';
+  if (lower.endsWith('.mov')) return 'video/quicktime';
+  return '';
+}
+
+function fileToBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('read-failed'));
+    reader.onload = () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      resolve(result.includes(',') ? result.slice(result.indexOf(',') + 1) : result);
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+type StreamEvent =
+  | { type: 'delta'; text?: string }
+  | { type: 'thought'; reply?: string; mood?: string; gesture?: string }
+  | { type: 'pcm'; sampleRate?: number; engine?: string; dataBase64?: string }
+  | { type: 'audio'; engine?: string; mime?: string; dataBase64?: string }
+  | { type: 'done' }
+  | { type: 'error'; status?: number; error?: string };
+
+// Fallback catalog mirroring server.ts, used until /api/iris/spaces answers
+// (and if it cannot be reached, e.g. when only the static build is served).
+const FALLBACK_ENGINES: EngineOption[] = [
+  {
+    key: 'edge-tts',
+    label: 'HF Edge-TTS (Fast)',
+    voicesEs: [
+      'es-MX-DaliaNeural - es-MX (Female)',
+      'es-ES-XimenaNeural - es-ES (Female)',
+      'es-ES-ElviraNeural - es-ES (Female)',
+      'es-MX-JorgeNeural - es-MX (Male)',
+    ],
+    voicesEn: [
+      'en-US-AvaMultilingualNeural - en-US (Female)',
+      'en-US-AriaNeural - en-US (Female)',
+      'en-US-JennyNeural - en-US (Female)',
+      'en-US-AndrewMultilingualNeural - en-US (Male)',
+    ],
+  },
+  {
+    key: 'gemini-tts',
+    label: 'Gemini Stream PCM (Fast)',
+    voicesEs: ['Kore', 'Zephyr', 'Puck', 'Charon', 'Fenrir'],
+    voicesEn: ['Kore', 'Zephyr', 'Puck', 'Charon', 'Fenrir'],
+  },
+  {
+    key: 'supertonic-66m',
+    label: 'HF Supertonic-66M (Quantized ONNX)',
+    voicesEs: ['F1', 'F2', 'M1', 'M2'],
+    voicesEn: ['F1', 'F2', 'M1', 'M2'],
+  },
+  {
+    key: 'qwen3-tts',
+    label: 'HF Qwen3-TTS',
+    voicesEs: ['Vivian', 'Serena', 'Ono_anna', 'Sohee', 'Ryan', 'Aiden'],
+    voicesEn: ['Vivian', 'Serena', 'Ono_anna', 'Sohee', 'Ryan', 'Aiden'],
+  },
+  {
+    key: 'chatterbox',
+    label: 'HF Chatterbox',
+    voicesEs: ['es', 'en', 'fr', 'pt', 'it', 'ja'],
+    voicesEn: ['en', 'es', 'fr', 'pt', 'it', 'ja'],
+  },
+];
+
+const COPY = {
+  es: {
+    eyebrow: 'Iris · Asistente de voz',
+    title: 'Habla con Iris',
+    subtitle:
+      'Escríbele, háblale por micrófono o compártele una imagen, un documento o un video. Iris te escucha, razona rápido y te responde con voz, como una buena amiga.',
+    placeholder: 'Escríbele algo a Iris…',
+    send: 'Enviar mensaje a Iris',
+    stop: 'Detener a Iris',
+    micStart: 'Hablar con Iris por micrófono',
+    micStop: 'Detener el micrófono',
+    micUnsupported:
+      'Tu navegador no soporta reconocimiento de voz. Puedes escribirle a Iris en el cuadro de texto.',
+    micDenied:
+      'No pude acceder al micrófono. Revisa el permiso del navegador o escríbele a Iris.',
+    engine: 'Motor de voz',
+    voice: 'Voz',
+    language: 'Idioma',
+    you: 'Tú',
+    iris: 'Iris',
+    status: {
+      idle: 'Lista para escucharte',
+      listening: 'Escuchando… habla ahora',
+      thinking: 'Pensando…',
+      speaking: 'Hablando…',
+      error: 'Algo salió mal',
+    } as Record<VoiceStatus, string>,
+    suggestions: ['Hola Iris, preséntate', 'Cuéntame algo curioso', '¿Qué puedes hacer?'],
+    emptyHint: 'Tu conversación con Iris aparecerá aquí.',
+    chars: 'caracteres',
+    attach: 'Adjuntar imagen, documento o video',
+    attachHint: 'Imagen hasta 4 MB · video hasta 10 MB · PDF hasta 8 MB · texto .txt/.md',
+    removeAttachment: 'Quitar adjunto',
+    attachmentOnly: 'Mira lo que te compartí y dime tu apreciación.',
+    attached: 'Adjunto',
+    tooManyFiles: 'Puedes adjuntar hasta 3 archivos a la vez.',
+    unsupportedFile: 'Ese tipo de archivo no está soportado. Usa imagen, video, PDF, .txt o .md.',
+    fileTooLarge: (name: string, maxMb: number) =>
+      `"${name}" es demasiado grande (máximo ${maxMb} MB). Para videos grandes hará falta una segunda fase con subida por partes.`,
+    interruptHint: 'Puedes interrumpirla hablando o escribiendo de nuevo.',
+  },
+  en: {
+    eyebrow: 'Iris · Voice assistant',
+    title: 'Talk to Iris',
+    subtitle:
+      'Type, talk through your microphone, or share an image, document or video. Iris listens, reasons fast and answers back with her voice, like a good friend.',
+    placeholder: 'Write something to Iris…',
+    send: 'Send message to Iris',
+    stop: 'Stop Iris',
+    micStart: 'Talk to Iris with the microphone',
+    micStop: 'Stop the microphone',
+    micUnsupported:
+      'Your browser does not support speech recognition. You can type to Iris instead.',
+    micDenied: 'I could not access the microphone. Check the browser permission or type to Iris.',
+    engine: 'Voice engine',
+    voice: 'Voice',
+    language: 'Language',
+    you: 'You',
+    iris: 'Iris',
+    status: {
+      idle: 'Ready to listen',
+      listening: 'Listening… speak now',
+      thinking: 'Thinking…',
+      speaking: 'Speaking…',
+      error: 'Something went wrong',
+    } as Record<VoiceStatus, string>,
+    suggestions: ['Hi Iris, introduce yourself', 'Tell me something curious', 'What can you do?'],
+    emptyHint: 'Your conversation with Iris will appear here.',
+    chars: 'characters',
+    attach: 'Attach an image, document or video',
+    attachHint: 'Image up to 4 MB · video up to 10 MB · PDF up to 8 MB · .txt/.md text',
+    removeAttachment: 'Remove attachment',
+    attachmentOnly: 'Look at what I shared and tell me what you think.',
+    attached: 'Attachment',
+    tooManyFiles: 'You can attach up to 3 files at a time.',
+    unsupportedFile: 'That file type is not supported. Use an image, video, PDF, .txt or .md.',
+    fileTooLarge: (name: string, maxMb: number) =>
+      `"${name}" is too large (max ${maxMb} MB). Large videos will need a second phase with chunked uploads.`,
+    interruptHint: 'You can interrupt her by speaking or typing again.',
+  },
+} as const;
+
+function friendlyError(status: number | undefined, raw: string, lang: Lang): string {
+  const lower = raw.toLowerCase();
+  if (status === 503 || lower.includes('not configured') || lower.includes('gemini_api_key')) {
+    return lang === 'es'
+      ? 'Iris aún no puede pensar: falta configurar GEMINI_API_KEY en el servidor. Configúrala en el archivo .env y reinicia el servidor.'
+      : 'Iris cannot think yet: GEMINI_API_KEY is not configured on the server. Set it in the .env file and restart the server.';
+  }
+  if (status === 429 || lower.includes('429') || lower.includes('resource_exhausted')) {
+    return lang === 'es'
+      ? 'Iris alcanzó el límite de uso por ahora. Espera un momento e inténtalo de nuevo.'
+      : 'Iris hit its usage limit for now. Wait a moment and try again.';
+  }
+  if (status === 403 || lower.includes('permission_denied')) {
+    return lang === 'es'
+      ? 'El servidor rechazó la petición por permisos. Revisa la configuración de la clave de Gemini.'
+      : 'The server rejected the request over permissions. Check the Gemini key configuration.';
+  }
+  return lang === 'es'
+    ? `Iris no pudo responder (${raw || 'error desconocido'}). Inténtalo de nuevo.`
+    : `Iris could not reply (${raw || 'unknown error'}). Please try again.`;
+}
+
+function base64ToBytes(base64: string): Uint8Array {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
+// Minimal Web Speech API typing (not part of the standard TS DOM lib).
+interface SpeechRecognitionLike {
+  lang: string;
+  interimResults: boolean;
+  continuous: boolean;
+  maxAlternatives: number;
+  start: () => void;
+  stop: () => void;
+  abort: () => void;
+  onresult: ((event: SpeechRecognitionEventLike) => void) | null;
+  onerror: ((event: { error?: string }) => void) | null;
+  onend: (() => void) | null;
+}
+interface SpeechRecognitionEventLike {
+  resultIndex: number;
+  results: ArrayLike<{
+    isFinal: boolean;
+    0: { transcript: string };
+  }>;
+}
+
+function getSpeechRecognitionCtor(): (new () => SpeechRecognitionLike) | null {
+  if (typeof window === 'undefined') return null;
+  const w = window as unknown as Record<string, unknown>;
+  const ctor = w.SpeechRecognition ?? w.webkitSpeechRecognition;
+  return typeof ctor === 'function' ? (ctor as new () => SpeechRecognitionLike) : null;
+}
+
+export function IrisVoiceSection() {
+  const [lang, setLang] = useState<Lang>('es');
+  const [engines, setEngines] = useState<EngineOption[]>(FALLBACK_ENGINES);
+  const [engineKey, setEngineKey] = useState('edge-tts');
+  const [voice, setVoice] = useState(FALLBACK_ENGINES[0].voicesEs[0]);
+  const [status, setStatus] = useState<VoiceStatus>('idle');
+  const [input, setInput] = useState('');
+  const [interim, setInterim] = useState('');
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [streamingReply, setStreamingReply] = useState('');
+  const [mood, setMood] = useState<string | null>(null);
+  const [lastEngineLabel, setLastEngineLabel] = useState<string | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [micSupported] = useState<boolean>(() => getSpeechRecognitionCtor() !== null);
+  const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
+
+  const copy = COPY[lang];
+  const engine = engines.find((e) => e.key === engineKey) ?? engines[0];
+  const voiceOptions = engine ? (lang === 'es' ? engine.voicesEs : engine.voicesEn) : [];
+
+  const abortRef = useRef<AbortController | null>(null);
+  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const nextStartTimeRef = useRef(0);
+  const activeSourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set());
+  const generationRef = useRef(0);
+  const streamDoneRef = useRef(true);
+  const statusRef = useRef<VoiceStatus>('idle');
+  const logRef = useRef<HTMLDivElement | null>(null);
+  const attachmentsRef = useRef<PendingAttachment[]>([]);
+  const streamingReplyRef = useRef('');
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    attachmentsRef.current = pendingAttachments;
+  }, [pendingAttachments]);
+
+  useEffect(() => {
+    streamingReplyRef.current = streamingReply;
+  }, [streamingReply]);
+
+  const setStatusBoth = useCallback((next: VoiceStatus) => {
+    statusRef.current = next;
+    setStatus(next);
+  }, []);
+
+  // Load the live engine/voice catalog; keep the fallback if it fails.
+  useEffect(() => {
+    let cancelled = false;
+    fetch('/api/iris/spaces')
+      .then(async (res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return (await res.json()) as { engines?: EngineOption[] };
+      })
+      .then((data) => {
+        if (cancelled || !Array.isArray(data.engines) || data.engines.length === 0) return;
+        const clean = data.engines.filter(
+          (e) => e && typeof e.key === 'string' && Array.isArray(e.voicesEs),
+        );
+        if (clean.length > 0) setEngines(clean);
+      })
+      .catch(() => {
+        // Static-only serving or server down: the fallback catalog still works
+        // for the selectors, and sending will surface a friendly error.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Keep the selected voice valid when engine/language/catalog changes.
+  useEffect(() => {
+    if (voiceOptions.length > 0 && !voiceOptions.includes(voice)) {
+      setVoice(voiceOptions[0]);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [engineKey, lang, engines]);
+
+  // Keep the conversation scrolled to the latest message.
+  useEffect(() => {
+    const el = logRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [messages, streamingReply, interim]);
+
+  const ensureAudioContext = useCallback((): AudioContext | null => {
+    if (typeof window === 'undefined') return null;
+    if (!audioCtxRef.current) {
+      const Ctor =
+        window.AudioContext ??
+        (window as unknown as Record<string, unknown>).webkitAudioContext;
+      if (typeof Ctor !== 'function') return null;
+      audioCtxRef.current = new (Ctor as typeof AudioContext)();
+    }
+    if (audioCtxRef.current.state === 'suspended') {
+      void audioCtxRef.current.resume();
+    }
+    return audioCtxRef.current;
+  }, []);
+
+  const maybeFinishSpeaking = useCallback(() => {
+    if (
+      streamDoneRef.current &&
+      activeSourcesRef.current.size === 0 &&
+      statusRef.current === 'speaking'
+    ) {
+      setStatusBoth('idle');
+    }
+  }, [setStatusBoth]);
+
+  const scheduleBuffer = useCallback(
+    (buffer: AudioBuffer, generation: number) => {
+      const ctx = ensureAudioContext();
+      if (!ctx || generation !== generationRef.current) return;
+      const source = ctx.createBufferSource();
+      source.buffer = buffer;
+      source.connect(ctx.destination);
+      const startAt = Math.max(ctx.currentTime + 0.02, nextStartTimeRef.current);
+      nextStartTimeRef.current = startAt + buffer.duration;
+      activeSourcesRef.current.add(source);
+      source.onended = () => {
+        activeSourcesRef.current.delete(source);
+        maybeFinishSpeaking();
+      };
+      setStatusBoth('speaking');
+      source.start(startAt);
+    },
+    [ensureAudioContext, maybeFinishSpeaking, setStatusBoth],
+  );
+
+  const enqueuePcm = useCallback(
+    (dataBase64: string, sampleRate: number, generation: number) => {
+      const ctx = ensureAudioContext();
+      if (!ctx) return;
+      const bytes = base64ToBytes(dataBase64);
+      const sampleCount = Math.floor(bytes.byteLength / 2);
+      if (sampleCount === 0) return;
+      const view = new DataView(bytes.buffer, bytes.byteOffset, sampleCount * 2);
+      const buffer = ctx.createBuffer(1, sampleCount, sampleRate || 16000);
+      const channel = buffer.getChannelData(0);
+      for (let i = 0; i < sampleCount; i += 1) {
+        channel[i] = view.getInt16(i * 2, true) / 32768;
+      }
+      scheduleBuffer(buffer, generation);
+    },
+    [ensureAudioContext, scheduleBuffer],
+  );
+
+  const enqueueEncodedAudio = useCallback(
+    async (dataBase64: string, generation: number) => {
+      const ctx = ensureAudioContext();
+      if (!ctx) return;
+      const bytes = base64ToBytes(dataBase64);
+      // decodeAudioData detaches the buffer, so hand it a copy.
+      const copyBuffer = bytes.buffer.slice(
+        bytes.byteOffset,
+        bytes.byteOffset + bytes.byteLength,
+      ) as ArrayBuffer;
+      try {
+        const buffer = await ctx.decodeAudioData(copyBuffer);
+        scheduleBuffer(buffer, generation);
+      } catch {
+        // Undecodable chunk: keep the text reply, skip this audio piece.
+      }
+    },
+    [ensureAudioContext, scheduleBuffer],
+  );
+
+  const stopAll = useCallback(() => {
+    generationRef.current += 1;
+    abortRef.current?.abort();
+    abortRef.current = null;
+    recognitionRef.current?.abort();
+    recognitionRef.current = null;
+    for (const source of activeSourcesRef.current) {
+      try {
+        source.onended = null;
+        source.stop();
+      } catch {
+        // Already stopped.
+      }
+    }
+    activeSourcesRef.current.clear();
+    nextStartTimeRef.current = 0;
+    streamDoneRef.current = true;
+    setInterim('');
+    // Barge-in / stop: keep whatever Iris already managed to say.
+    const partial = streamingReplyRef.current.trim();
+    if (partial) {
+      setMessages((prev) =>
+        prev.length > 0 && prev[prev.length - 1].role === 'iris' && prev[prev.length - 1].text === partial
+          ? prev
+          : [...prev, { role: 'iris', text: partial }],
+      );
+      streamingReplyRef.current = '';
+      setStreamingReply('');
+    }
+    setStatusBoth('idle');
+  }, [setStatusBoth]);
+
+  // Stop everything when the section unmounts.
+  useEffect(() => stopAll, [stopAll]);
+
+  const addFiles = useCallback(
+    (files: FileList | null) => {
+      if (!files || files.length === 0) return;
+      const incoming = Array.from(files);
+      if (attachmentsRef.current.length + incoming.length > MAX_ATTACHMENTS) {
+        setErrorMessage(copy.tooManyFiles);
+        setStatusBoth('error');
+        return;
+      }
+      const accepted: PendingAttachment[] = [];
+      for (const file of incoming) {
+        const mimeType = mimeForFile(file);
+        const rule = ATTACHMENT_RULES[mimeType];
+        if (!rule) {
+          setErrorMessage(copy.unsupportedFile);
+          setStatusBoth('error');
+          return;
+        }
+        if (file.size > rule.maxBytes) {
+          setErrorMessage(
+            copy.fileTooLarge(file.name, Math.max(1, Math.round(rule.maxBytes / (1024 * 1024)))),
+          );
+          setStatusBoth('error');
+          return;
+        }
+        accepted.push({
+          id: `${file.name}-${file.size}-${file.lastModified}-${Math.random().toString(36).slice(2, 8)}`,
+          file,
+          kind: rule.kind,
+          mimeType,
+          previewUrl:
+            rule.kind === 'image' || rule.kind === 'video' ? URL.createObjectURL(file) : null,
+        });
+      }
+      setErrorMessage(null);
+      if (statusRef.current === 'error') setStatusBoth('idle');
+      setPendingAttachments((prev) => [...prev, ...accepted]);
+    },
+    [copy.fileTooLarge, copy.tooManyFiles, copy.unsupportedFile, setStatusBoth],
+  );
+
+  const removeAttachment = useCallback((id: string) => {
+    setPendingAttachments((prev) => {
+      const target = prev.find((a) => a.id === id);
+      if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl);
+      return prev.filter((a) => a.id !== id);
+    });
+  }, []);
+
+  const sendMessage = useCallback(
+    async (rawText: string) => {
+      const attachmentsToSend = attachmentsRef.current;
+      const prompt =
+        rawText.trim().slice(0, 400) || (attachmentsToSend.length > 0 ? copy.attachmentOnly : '');
+      if (!prompt) return;
+      // Barge-in: speaking/typing again interrupts Iris immediately.
+      if (statusRef.current === 'thinking' || statusRef.current === 'speaking') {
+        stopAll();
+      } else if (statusRef.current === 'listening') {
+        recognitionRef.current?.abort();
+        recognitionRef.current = null;
+        setInterim('');
+      }
+      ensureAudioContext(); // unlock audio inside the user gesture
+      const generation = generationRef.current + 1;
+      generationRef.current = generation;
+      streamDoneRef.current = false;
+      setErrorMessage(null);
+      setStreamingReply('');
+      streamingReplyRef.current = '';
+      setMood(null);
+      const attachmentLabel =
+        attachmentsToSend.length > 0
+          ? `\n${copy.attached}: ${attachmentsToSend.map((a) => a.file.name).join(', ')}`
+          : '';
+      setMessages((prev) => [...prev, { role: 'user', text: `${prompt}${attachmentLabel}` }]);
+      setPendingAttachments([]);
+      attachmentsRef.current = [];
+      setStatusBoth('thinking');
+
+      const controller = new AbortController();
+      abortRef.current = controller;
+      const history = messages.slice(-4).map((m) => ({ role: m.role, text: m.text }));
+      let replyText = '';
+      let sawError = false;
+
+      try {
+        const attachments = await Promise.all(
+          attachmentsToSend.map(async (attachment) => {
+            const base = {
+              kind: attachment.kind,
+              name: attachment.file.name,
+              mimeType: attachment.mimeType,
+            };
+            if (
+              attachment.mimeType === 'text/plain' ||
+              attachment.mimeType === 'text/markdown'
+            ) {
+              const text = (await attachment.file.text()).slice(0, 12000);
+              return { ...base, text };
+            }
+            return { ...base, dataBase64: await fileToBase64(attachment.file) };
+          }),
+        );
+        for (const attachment of attachmentsToSend) {
+          if (attachment.previewUrl) URL.revokeObjectURL(attachment.previewUrl);
+        }
+
+        const res = await fetch('/api/iris/stream', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            mode: 'chat',
+            prompt,
+            lang,
+            engine: engineKey,
+            voice,
+            history,
+            attachments,
+          }),
+          signal: controller.signal,
+        });
+
+        if (!res.ok || !res.body) {
+          let detail = '';
+          try {
+            const data = (await res.json()) as { error?: string };
+            detail = data.error ?? '';
+          } catch {
+            detail = `HTTP ${res.status}`;
+          }
+          throw Object.assign(new Error(detail), { status: res.status });
+        }
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let pending = '';
+
+        const handleEvent = (event: StreamEvent) => {
+          if (generation !== generationRef.current) return;
+          switch (event.type) {
+            case 'delta':
+              replyText += event.text ?? '';
+              setStreamingReply(replyText);
+              break;
+            case 'thought':
+              if (event.reply) {
+                replyText = event.reply;
+                setStreamingReply(replyText);
+              }
+              if (event.mood) setMood(event.mood);
+              break;
+            case 'pcm':
+              if (event.engine) setLastEngineLabel(event.engine);
+              if (event.dataBase64) {
+                enqueuePcm(event.dataBase64, event.sampleRate ?? 16000, generation);
+              }
+              break;
+            case 'audio':
+              if (event.engine) setLastEngineLabel(event.engine);
+              if (event.dataBase64) void enqueueEncodedAudio(event.dataBase64, generation);
+              break;
+            case 'error':
+              sawError = true;
+              setErrorMessage(friendlyError(event.status, event.error ?? '', lang));
+              setStatusBoth('error');
+              break;
+            case 'done':
+              break;
+            default:
+              break;
+          }
+        };
+
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          pending += decoder.decode(value, { stream: true });
+          let newlineIndex = pending.indexOf('\n');
+          while (newlineIndex >= 0) {
+            const line = pending.slice(0, newlineIndex).trim();
+            pending = pending.slice(newlineIndex + 1);
+            if (line) {
+              try {
+                handleEvent(JSON.parse(line) as StreamEvent);
+              } catch {
+                // Ignore malformed NDJSON lines.
+              }
+            }
+            newlineIndex = pending.indexOf('\n');
+          }
+        }
+        const tail = pending.trim();
+        if (tail) {
+          try {
+            handleEvent(JSON.parse(tail) as StreamEvent);
+          } catch {
+            // Ignore malformed trailing data.
+          }
+        }
+      } catch (err) {
+        if (generation !== generationRef.current) return;
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        sawError = true;
+        const status = (err as { status?: number }).status;
+        const raw = err instanceof Error ? err.message : '';
+        const isNetwork = err instanceof TypeError;
+        setErrorMessage(
+          isNetwork
+            ? lang === 'es'
+              ? 'No pude conectar con el servidor de Iris. Verifica que esté corriendo (bun run dev) e inténtalo de nuevo.'
+              : 'I could not reach the Iris server. Make sure it is running (bun run dev) and try again.'
+            : friendlyError(status, raw, lang),
+        );
+        setStatusBoth('error');
+      } finally {
+        if (generation === generationRef.current) {
+          streamDoneRef.current = true;
+          if (replyText.trim()) {
+            const finalReply = replyText.trim();
+            setMessages((prev) => [...prev, { role: 'iris', text: finalReply }]);
+          }
+          setStreamingReply('');
+          if (!sawError) {
+            if (activeSourcesRef.current.size > 0) setStatusBoth('speaking');
+            else if (statusRef.current !== 'error') setStatusBoth('idle');
+          }
+          abortRef.current = null;
+        }
+      }
+    },
+    [
+      copy.attached,
+      copy.attachmentOnly,
+      engineKey,
+      enqueueEncodedAudio,
+      enqueuePcm,
+      ensureAudioContext,
+      lang,
+      messages,
+      setStatusBoth,
+      stopAll,
+      voice,
+    ],
+  );
+
+  const toggleMic = useCallback(() => {
+    if (statusRef.current === 'listening') {
+      recognitionRef.current?.stop();
+      return;
+    }
+    // Barge-in: tapping the mic while Iris thinks/speaks interrupts her
+    // and starts listening right away.
+    if (statusRef.current === 'thinking' || statusRef.current === 'speaking') {
+      stopAll();
+    }
+    const Ctor = getSpeechRecognitionCtor();
+    if (!Ctor) {
+      setErrorMessage(copy.micUnsupported);
+      setStatusBoth('error');
+      return;
+    }
+    ensureAudioContext();
+    setErrorMessage(null);
+    const recognition = new Ctor();
+    recognition.lang = lang === 'es' ? 'es-MX' : 'en-US';
+    recognition.interimResults = true;
+    recognition.continuous = false;
+    recognition.maxAlternatives = 1;
+
+    let finalTranscript = '';
+    recognition.onresult = (event) => {
+      let interimText = '';
+      for (let i = event.resultIndex; i < event.results.length; i += 1) {
+        const result = event.results[i];
+        if (result.isFinal) finalTranscript += result[0].transcript;
+        else interimText += result[0].transcript;
+      }
+      setInterim(interimText || finalTranscript);
+    };
+    recognition.onerror = (event) => {
+      if (event.error === 'aborted' || event.error === 'no-speech') return;
+      setErrorMessage(copy.micDenied);
+      setStatusBoth('error');
+    };
+    recognition.onend = () => {
+      recognitionRef.current = null;
+      setInterim('');
+      if (statusRef.current === 'listening') setStatusBoth('idle');
+      const text = finalTranscript.trim();
+      if (text) void sendMessage(text);
+    };
+
+    recognitionRef.current = recognition;
+    setStatusBoth('listening');
+    try {
+      recognition.start();
+    } catch {
+      recognitionRef.current = null;
+      setErrorMessage(copy.micDenied);
+      setStatusBoth('error');
+    }
+  }, [copy.micDenied, copy.micUnsupported, ensureAudioContext, lang, sendMessage, setStatusBoth, stopAll]);
+
+  const busy = status === 'thinking' || status === 'speaking';
+  const orbGradient =
+    status === 'listening'
+      ? 'linear-gradient(137deg, #4361EE 0%, #E0AEFF 45%, #F72585 100%)'
+      : status === 'error'
+        ? 'linear-gradient(137deg, #7f1d1d 0%, #ef4444 55%, #f97316 100%)'
+        : 'linear-gradient(137deg, #FF3D77 0%, #FFB1CE 45%, #FF9D3C 100%)';
+
+  const selectClass =
+    'w-full rounded-xl border border-white/15 bg-white/5 px-3 py-2 text-sm text-white outline-none transition focus-visible:border-white/50 focus-visible:ring-2 focus-visible:ring-fuchsia-400/60 disabled:opacity-50 [&>option]:text-black';
+
+  return (
+    <section
+      id="iris-voice"
+      aria-label={copy.title}
+      className="relative overflow-hidden bg-[#0A0A0B] px-6 py-16 font-sans text-white md:px-12 md:py-24"
+    >
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-0"
+        style={{
+          background:
+            'radial-gradient(circle at 20% 15%, rgb(255 61 119 / 0.16), transparent 36%), radial-gradient(circle at 85% 90%, rgb(67 97 238 / 0.16), transparent 38%)',
+        }}
+      />
+      <div className="relative mx-auto grid w-full max-w-6xl gap-10 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)] lg:gap-14">
+        {/* Intro + orb */}
+        <div className="flex flex-col items-center text-center lg:items-start lg:text-left">
+          <p className="text-xs font-semibold uppercase tracking-[0.3em] text-white/50">
+            {copy.eyebrow}
+          </p>
+          <h2 className="mt-4 text-4xl font-semibold tracking-tight md:text-6xl">{copy.title}</h2>
+          <p className="mt-4 max-w-md text-base leading-relaxed text-white/65">{copy.subtitle}</p>
+
+          <div className="relative mt-10 flex h-44 w-44 items-center justify-center" aria-hidden="true">
+            {(status === 'listening' || status === 'speaking') && (
+              <>
+                <span className="absolute inset-0 animate-ping rounded-full bg-fuchsia-500/20 motion-reduce:animate-none" />
+                <span className="absolute inset-4 animate-pulse rounded-full bg-orange-400/15 motion-reduce:animate-none" />
+              </>
+            )}
+            <div
+              className={`flex h-32 w-32 items-center justify-center rounded-full shadow-[0_24px_70px_-18px_rgba(247,37,133,0.65)] transition-transform duration-500 ${
+                status === 'speaking' || status === 'listening'
+                  ? 'scale-110'
+                  : status === 'thinking'
+                    ? 'scale-95'
+                    : 'scale-100'
+              }`}
+              style={{ background: orbGradient }}
+            >
+              {status === 'thinking' ? (
+                <LoaderCircle className="h-12 w-12 animate-spin text-white motion-reduce:animate-none" />
+              ) : status === 'speaking' ? (
+                <Volume2 className="h-12 w-12 text-white" />
+              ) : status === 'listening' ? (
+                <Mic className="h-12 w-12 text-white" />
+              ) : (
+                <Waves className="h-12 w-12 text-white" />
+              )}
+            </div>
+          </div>
+
+          <p aria-live="polite" className="mt-6 text-sm font-medium text-white/80">
+            {copy.status[status]}
+            {mood && status !== 'error' ? <span className="text-white/45"> · {mood}</span> : null}
+          </p>
+          {lastEngineLabel && (
+            <p className="mt-1 max-w-full truncate text-xs text-white/40">{lastEngineLabel}</p>
+          )}
+
+          <div className="mt-8 grid w-full max-w-md grid-cols-1 gap-3 text-left sm:grid-cols-3 lg:max-w-none">
+            <div>
+              <label htmlFor="iris-lang" className="mb-1.5 block text-xs font-medium text-white/55">
+                {copy.language}
+              </label>
+              <select
+                id="iris-lang"
+                className={selectClass}
+                value={lang}
+                disabled={busy || status === 'listening'}
+                onChange={(e) => setLang(e.target.value as Lang)}
+              >
+                <option value="es">Español</option>
+                <option value="en">English</option>
+              </select>
+            </div>
+            <div>
+              <label htmlFor="iris-engine" className="mb-1.5 block text-xs font-medium text-white/55">
+                {copy.engine}
+              </label>
+              <select
+                id="iris-engine"
+                className={selectClass}
+                value={engineKey}
+                disabled={busy || status === 'listening'}
+                onChange={(e) => setEngineKey(e.target.value)}
+              >
+                {engines.map((e) => (
+                  <option key={e.key} value={e.key}>
+                    {e.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label htmlFor="iris-voice" className="mb-1.5 block text-xs font-medium text-white/55">
+                {copy.voice}
+              </label>
+              <select
+                id="iris-voice"
+                className={selectClass}
+                value={voice}
+                disabled={busy || status === 'listening'}
+                onChange={(e) => setVoice(e.target.value)}
+              >
+                {voiceOptions.map((v) => (
+                  <option key={v} value={v}>
+                    {v.split(' - ')[0]}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+        </div>
+
+        {/* Conversation panel */}
+        <div className="flex min-h-[480px] flex-col rounded-3xl border border-white/10 bg-white/[0.04] p-4 shadow-[0_30px_90px_-30px_rgba(0,0,0,0.9)] backdrop-blur md:p-6">
+          <div
+            ref={logRef}
+            role="log"
+            aria-label={copy.title}
+            aria-live="polite"
+            className="flex-1 space-y-3 overflow-y-auto pr-1"
+          >
+            {messages.length === 0 && !streamingReply && !interim && (
+              <div className="flex h-full flex-col items-center justify-center gap-5 py-10 text-center">
+                <p className="text-sm text-white/45">{copy.emptyHint}</p>
+                <div className="flex flex-wrap justify-center gap-2">
+                  {copy.suggestions.map((suggestion) => (
+                    <button
+                      key={suggestion}
+                      type="button"
+                      onClick={() => void sendMessage(suggestion)}
+                      className="rounded-full border border-white/15 bg-white/5 px-4 py-2 text-sm text-white/80 transition hover:border-white/40 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-fuchsia-400/70"
+                    >
+                      {suggestion}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {messages.map((message, index) => (
+              <div
+                key={`${index}-${message.role}`}
+                className={`flex ${message.role === 'user' ? 'justify-end' : 'justify-start'}`}
+              >
+                <div
+                  className={`max-w-[85%] rounded-2xl px-4 py-3 text-sm leading-relaxed ${
+                    message.role === 'user'
+                      ? 'rounded-br-md bg-gradient-to-br from-[#FF3D77] to-[#FF9D3C] text-white'
+                      : 'rounded-bl-md border border-white/10 bg-white/[0.07] text-white/90'
+                  }`}
+                >
+                  <span className="mb-1 block text-[11px] font-semibold uppercase tracking-wider opacity-60">
+                    {message.role === 'user' ? copy.you : copy.iris}
+                  </span>
+                  {message.text}
+                </div>
+              </div>
+            ))}
+
+            {interim && (
+              <div className="flex justify-end">
+                <div className="max-w-[85%] rounded-2xl rounded-br-md border border-dashed border-white/30 px-4 py-3 text-sm italic text-white/70">
+                  {interim}
+                </div>
+              </div>
+            )}
+
+            {streamingReply && (
+              <div className="flex justify-start">
+                <div className="max-w-[85%] rounded-2xl rounded-bl-md border border-white/10 bg-white/[0.07] px-4 py-3 text-sm leading-relaxed text-white/90">
+                  <span className="mb-1 block text-[11px] font-semibold uppercase tracking-wider opacity-60">
+                    {copy.iris}
+                  </span>
+                  {streamingReply}
+                </div>
+              </div>
+            )}
+
+            {status === 'thinking' && !streamingReply && (
+              <p className="flex items-center gap-2 text-sm text-white/50">
+                <LoaderCircle className="h-4 w-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+                {copy.status.thinking}
+              </p>
+            )}
+          </div>
+
+          {errorMessage && (
+            <p
+              role="alert"
+              className="mt-4 rounded-xl border border-red-400/30 bg-red-500/10 px-4 py-3 text-sm leading-relaxed text-red-100"
+            >
+              {errorMessage}
+            </p>
+          )}
+          {!micSupported && !errorMessage && (
+            <p className="mt-4 rounded-xl border border-white/10 bg-white/[0.04] px-4 py-3 text-sm text-white/60">
+              {copy.micUnsupported}
+            </p>
+          )}
+
+          {/* Attachments: image / video / document vision */}
+          <div className="mt-4">
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              accept="image/png,image/jpeg,image/webp,image/gif,video/mp4,video/webm,video/quicktime,.mov,application/pdf,text/plain,text/markdown,.txt,.md"
+              className="sr-only"
+              aria-label={copy.attach}
+              onChange={(e) => {
+                addFiles(e.target.files);
+                e.target.value = '';
+              }}
+            />
+            <div className="flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                disabled={pendingAttachments.length >= MAX_ATTACHMENTS}
+                className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-white/5 px-4 py-2 text-sm text-white/85 transition hover:border-white/40 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-fuchsia-400/70 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                <Paperclip className="h-4 w-4" aria-hidden="true" />
+                {copy.attach}
+              </button>
+              <span className="text-xs text-white/40">{copy.attachHint}</span>
+            </div>
+
+            {pendingAttachments.length > 0 && (
+              <ul className="mt-3 flex flex-wrap gap-3" aria-label={copy.attached}>
+                {pendingAttachments.map((attachment) => (
+                  <li
+                    key={attachment.id}
+                    className="relative w-28 overflow-hidden rounded-2xl border border-white/12 bg-white/[0.05]"
+                  >
+                    {attachment.kind === 'image' && attachment.previewUrl ? (
+                      <img
+                        src={attachment.previewUrl}
+                        alt={attachment.file.name}
+                        className="h-20 w-full object-cover"
+                      />
+                    ) : attachment.kind === 'video' && attachment.previewUrl ? (
+                      <video
+                        src={attachment.previewUrl}
+                        muted
+                        playsInline
+                        preload="metadata"
+                        aria-label={attachment.file.name}
+                        className="h-20 w-full object-cover"
+                      />
+                    ) : (
+                      <div className="flex h-20 w-full items-center justify-center text-white/60">
+                        {attachment.kind === 'video' ? (
+                          <Film className="h-8 w-8" aria-hidden="true" />
+                        ) : attachment.kind === 'image' ? (
+                          <ImageIcon className="h-8 w-8" aria-hidden="true" />
+                        ) : (
+                          <FileText className="h-8 w-8" aria-hidden="true" />
+                        )}
+                      </div>
+                    )}
+                    <p className="truncate px-2 py-1.5 text-[11px] text-white/65" title={attachment.file.name}>
+                      {attachment.file.name}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => removeAttachment(attachment.id)}
+                      aria-label={`${copy.removeAttachment}: ${attachment.file.name}`}
+                      className="absolute right-1.5 top-1.5 flex h-7 w-7 items-center justify-center rounded-full bg-black/65 text-white transition hover:bg-black/85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-fuchsia-400/80"
+                    >
+                      <X className="h-4 w-4" aria-hidden="true" />
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+            {busy && <p className="mt-2 text-xs text-white/40">{copy.interruptHint}</p>}
+          </div>
+
+          <form
+            className="mt-4 flex items-end gap-2"
+            onSubmit={(e) => {
+              e.preventDefault();
+              const text = input;
+              setInput('');
+              void sendMessage(text);
+            }}
+          >
+            <button
+              type="button"
+              onClick={toggleMic}
+              disabled={!micSupported}
+              aria-label={status === 'listening' ? copy.micStop : copy.micStart}
+              aria-pressed={status === 'listening'}
+              className={`flex h-12 w-12 shrink-0 items-center justify-center rounded-full border transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-fuchsia-400/70 disabled:cursor-not-allowed disabled:opacity-40 ${
+                status === 'listening'
+                  ? 'border-fuchsia-400/60 bg-fuchsia-500/25 text-white'
+                  : 'border-white/15 bg-white/5 text-white/85 hover:border-white/40 hover:text-white'
+              }`}
+            >
+              <Mic className="h-5 w-5" aria-hidden="true" />
+            </button>
+
+            <div className="flex-1">
+              <label htmlFor="iris-input" className="sr-only">
+                {copy.placeholder}
+              </label>
+              <textarea
+                id="iris-input"
+                value={input}
+                maxLength={400}
+                rows={1}
+                placeholder={copy.placeholder}
+                onChange={(e) => setInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault();
+                    const text = input;
+                    setInput('');
+                    void sendMessage(text);
+                  }
+                }}
+                className="max-h-28 min-h-12 w-full resize-none rounded-2xl border border-white/15 bg-white/5 px-4 py-3 text-sm text-white placeholder:text-white/35 outline-none transition focus-visible:border-white/50 focus-visible:ring-2 focus-visible:ring-fuchsia-400/60 disabled:opacity-50"
+              />
+              <p className="mt-1 text-right text-[11px] text-white/35" aria-hidden="true">
+                {input.length}/400 {copy.chars}
+              </p>
+            </div>
+
+            {(busy || status === 'listening') && (
+              <button
+                type="button"
+                onClick={stopAll}
+                aria-label={copy.stop}
+                className="flex h-12 w-11 shrink-0 items-center justify-center rounded-full bg-red-500/90 text-white transition hover:bg-red-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-300/80 sm:w-12"
+              >
+                <Square className="h-5 w-5" aria-hidden="true" />
+              </button>
+            )}
+            <button
+              type="submit"
+              disabled={!input.trim() && pendingAttachments.length === 0}
+              aria-label={copy.send}
+              className="flex h-12 w-11 shrink-0 items-center justify-center rounded-full text-white transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-fuchsia-400/70 disabled:cursor-not-allowed disabled:opacity-40 sm:w-12"
+              style={{ background: 'linear-gradient(137deg, #FF3D77 0%, #FF9D3C 100%)' }}
+            >
+              <Send className="h-5 w-5" aria-hidden="true" />
+            </button>
+          </form>
+        </div>
+      </div>
+    </section>
+  );
+}

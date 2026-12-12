@@ -538,9 +538,107 @@ function synthesizeWithFallbackCached(
   return task;
 }
 
+// --- Multimodal attachments (vision) -------------------------------------
+// The client sends small files inline as base64 (images, short videos, PDFs)
+// or extracted text (.txt/.md). Large videos need the Gemini Files API and
+// are intentionally out of scope here; per-file and total caps keep inline
+// requests well under Gemini's inline-data limits.
+type AttachmentKind = "image" | "video" | "document";
+
+interface IrisAttachment {
+  kind: AttachmentKind;
+  name: string;
+  mimeType: string;
+  dataBase64?: string;
+  text?: string;
+}
+
+const ATTACHMENT_MIME_KINDS: Record<string, AttachmentKind> = {
+  "image/png": "image",
+  "image/jpeg": "image",
+  "image/webp": "image",
+  "image/gif": "image",
+  "video/mp4": "video",
+  "video/webm": "video",
+  "video/quicktime": "video",
+  "application/pdf": "document",
+  "text/plain": "document",
+  "text/markdown": "document",
+};
+
+const ATTACHMENT_MAX_BYTES: Record<AttachmentKind, number> = {
+  image: 4 * 1024 * 1024,
+  video: 10 * 1024 * 1024,
+  document: 8 * 1024 * 1024,
+};
+const ATTACHMENT_MAX_COUNT = 3;
+const ATTACHMENT_MAX_TOTAL_BYTES = 12 * 1024 * 1024;
+const ATTACHMENT_MAX_TEXT_CHARS = 12000;
+
+function parseAttachments(raw: unknown): { attachments: IrisAttachment[]; error?: string } {
+  if (raw === undefined || raw === null) return { attachments: [] };
+  if (!Array.isArray(raw)) return { attachments: [], error: "Attachments must be a list." };
+  if (raw.length > ATTACHMENT_MAX_COUNT) {
+    return { attachments: [], error: `At most ${ATTACHMENT_MAX_COUNT} attachments are allowed.` };
+  }
+
+  const attachments: IrisAttachment[] = [];
+  let totalBytes = 0;
+
+  for (const item of raw) {
+    const entry = (item ?? {}) as {
+      kind?: unknown;
+      name?: unknown;
+      mimeType?: unknown;
+      dataBase64?: unknown;
+      text?: unknown;
+    };
+    const mimeType = typeof entry.mimeType === "string" ? entry.mimeType.toLowerCase() : "";
+    const kind = ATTACHMENT_MIME_KINDS[mimeType];
+    if (!kind || entry.kind !== kind) {
+      return { attachments: [], error: `Unsupported attachment type: ${mimeType || "unknown"}.` };
+    }
+    const name = sanitizeText(entry.name, 120) || "attachment";
+
+    if (typeof entry.text === "string" && entry.text.trim()) {
+      if (kind !== "document") {
+        return { attachments: [], error: "Only documents can be sent as extracted text." };
+      }
+      attachments.push({
+        kind,
+        name,
+        mimeType,
+        text: entry.text.slice(0, ATTACHMENT_MAX_TEXT_CHARS),
+      });
+      continue;
+    }
+
+    const dataBase64 = typeof entry.dataBase64 === "string" ? entry.dataBase64 : "";
+    if (!dataBase64 || !/^[A-Za-z0-9+/=]+$/.test(dataBase64)) {
+      return { attachments: [], error: `Attachment "${name}" is missing valid base64 data.` };
+    }
+    const approxBytes = Math.floor((dataBase64.length * 3) / 4);
+    if (approxBytes > ATTACHMENT_MAX_BYTES[kind]) {
+      const maxMb = Math.round(ATTACHMENT_MAX_BYTES[kind] / (1024 * 1024));
+      return {
+        attachments: [],
+        error: `Attachment "${name}" is too large (max ${maxMb} MB for ${kind}).`,
+      };
+    }
+    totalBytes += approxBytes;
+    if (totalBytes > ATTACHMENT_MAX_TOTAL_BYTES) {
+      return { attachments: [], error: "Attachments are too large in total (max 12 MB)." };
+    }
+    attachments.push({ kind, name, mimeType, dataBase64 });
+  }
+
+  return { attachments };
+}
+
 async function startServer(): Promise<void> {
   const app = express();
-  app.use(express.json({ limit: "16kb" }));
+  // Sized for inline base64 attachments (validated per-file in parseAttachments).
+  app.use(express.json({ limit: "16mb" }));
 
   // Live catalog of Hugging Face Speech Synthesis Spaces + integrated engines
   app.get("/api/iris/spaces", async (_req: Request, res: Response) => {
@@ -672,8 +770,8 @@ async function startServer(): Promise<void> {
 
       const systemInstruction =
         lang === "es"
-          ? `Eres Iris, una IA viva, cálida y curiosa en un estudio 3D. Responde en español natural en 1 frase breve (máximo 115 caracteres, sin emojis ni markdown) lista para hablar en voz alta. Elige mood ('curious'|'happy'|'thoughtful'|'alert'|'playful'), gesture ('nod'|'tilt'|'wave'|'lean'|'none') y mirada (gazeX -0.7..0.7, gazeY -0.4..0.4).`
-          : `You are Iris, a lively warm AI in a 3D studio. Reply in 1 crisp spoken English sentence (max 115 chars, no emojis/markdown). Choose mood ('curious'|'happy'|'thoughtful'|'alert'|'playful'), gesture ('nod'|'tilt'|'wave'|'lean'|'none'), gazeX (-0.7..0.7), gazeY (-0.4..0.4).`;
+          ? `Eres Iris, una agente amena, amigable y cercana en un estudio 3D: escuchas con atención, razonas rápido y respondes como una buena amiga, con calidez y un toque de humor ligero. Responde en español natural en 1 frase breve (máximo 140 caracteres, sin emojis ni markdown) lista para hablar en voz alta. Elige mood ('curious'|'happy'|'thoughtful'|'alert'|'playful'), gesture ('nod'|'tilt'|'wave'|'lean'|'none') y mirada (gazeX -0.7..0.7, gazeY -0.4..0.4).`
+          : `You are Iris, a warm, friendly, approachable agent in a 3D studio: you listen closely, reason fast and reply like a good friend, with warmth and light humor. Reply in 1 crisp spoken English sentence (max 140 chars, no emojis/markdown). Choose mood ('curious'|'happy'|'thoughtful'|'alert'|'playful'), gesture ('nod'|'tilt'|'wave'|'lean'|'none'), gazeX (-0.7..0.7), gazeY (-0.4..0.4).`;
 
       const contentsPrompt =
         mode === "autonomous"
@@ -825,6 +923,7 @@ async function startServer(): Promise<void> {
         engine?: unknown;
         voice?: unknown;
         history?: unknown;
+        attachments?: unknown;
         context?: {
           idleSeconds?: unknown;
           pointerActive?: unknown;
@@ -835,7 +934,20 @@ async function startServer(): Promise<void> {
 
       const mode = body.mode === "autonomous" ? "autonomous" : "chat";
       const lang: "es" | "en" = body.lang === "en" ? "en" : "es";
-      const userPrompt = sanitizeText(body.prompt, 400);
+      const { attachments, error: attachmentError } = parseAttachments(body.attachments);
+      if (attachmentError) {
+        writeEvent({ type: "error", status: 400, error: attachmentError });
+        res.end();
+        return;
+      }
+      const hasAttachments = attachments.length > 0;
+      const userPrompt =
+        sanitizeText(body.prompt, 400) ||
+        (hasAttachments
+          ? lang === "es"
+            ? "Mira lo que te compartí y dime tu apreciación."
+            : "Look at what I shared and tell me what you think."
+          : "");
       const requestedEngine: VoiceEngineKey =
         typeof body.engine === "string" && ALLOWED_ENGINES.has(body.engine as VoiceEngineKey)
           ? (body.engine as VoiceEngineKey)
@@ -870,15 +982,41 @@ async function startServer(): Promise<void> {
           ? Math.max(0, Math.min(999, Math.round(body.context.interactionCount)))
           : 0;
 
+      const replyGuidance = hasAttachments
+        ? lang === "es"
+          ? "La persona te compartió un archivo: obsérvalo con atención y dale tu apreciación amigable en 2 o 3 frases cortas (máx. 420 caracteres, sin emojis ni markdown), mencionando algo concreto que veas o leas y tu opinión cálida."
+          : "The person shared a file with you: look at it closely and give your friendly appreciation in 2 or 3 short sentences (max 420 chars, no emojis/markdown), mentioning something concrete you see or read plus your warm opinion."
+        : lang === "es"
+          ? "Responde en español natural en 1 frase corta y amena (máx. 140 caracteres, sin emojis ni markdown)."
+          : "Reply in 1 short, friendly English sentence (max 140 chars, no emojis/markdown).";
+
       const systemInstruction =
         lang === "es"
-          ? `Eres Iris, una IA viva, cálida y curiosa en un estudio 3D. Responde en español natural en 1 frase corta (máx. 115 caracteres, sin emojis ni markdown) en la primera línea. En una segunda línea escribe exactamente: [META:{"mood":"happy","gesture":"wave","gazeX":0.1,"gazeY":0.0}] usando mood ('curious'|'happy'|'thoughtful'|'alert'|'playful'), gesture ('nod'|'tilt'|'wave'|'lean'|'none'), gazeX (-0.7..0.7), gazeY (-0.4..0.4).`
-          : `You are Iris, a lively warm AI in a 3D studio. Reply in 1 crisp English sentence (max 115 chars, no emojis/markdown) on line 1. On line 2 output exact metadata: [META:{"mood":"happy","gesture":"wave","gazeX":0.1,"gazeY":0.0}] with mood ('curious'|'happy'|'thoughtful'|'alert'|'playful'), gesture ('nod'|'tilt'|'wave'|'lean'|'none'), gazeX (-0.7..0.7), gazeY (-0.4..0.4).`;
+          ? `Eres Iris, una agente amena, amigable y cercana en un estudio 3D: escuchas con atención, razonas rápido y respondes como una buena amiga, con calidez y humor ligero. ${replyGuidance} Escribe tu respuesta en la primera línea. En una segunda línea escribe exactamente: [META:{"mood":"happy","gesture":"wave","gazeX":0.1,"gazeY":0.0}] usando mood ('curious'|'happy'|'thoughtful'|'alert'|'playful'), gesture ('nod'|'tilt'|'wave'|'lean'|'none'), gazeX (-0.7..0.7), gazeY (-0.4..0.4).`
+          : `You are Iris, a warm, friendly, approachable agent in a 3D studio: you listen closely, reason fast and reply like a good friend, with warmth and light humor. ${replyGuidance} Write your reply on line 1. On line 2 output exact metadata: [META:{"mood":"happy","gesture":"wave","gazeX":0.1,"gazeY":0.0}] with mood ('curious'|'happy'|'thoughtful'|'alert'|'playful'), gesture ('nod'|'tilt'|'wave'|'lean'|'none'), gazeX (-0.7..0.7), gazeY (-0.4..0.4).`;
 
       const contentsPrompt =
         mode === "autonomous"
           ? `idle=${idleSeconds}s, cursor=${pointerActive}, n=${interactionCount}. Reciente: ${historyItems.join(" | ") || "inicio"}. Di algo espontáneo y distinto.`
           : `Reciente: ${historyItems.join(" | ") || "inicio"}. Usuario: "${userPrompt}"`;
+
+      // Multimodal parts: inline files for Gemini vision + extracted text.
+      const attachmentParts: Array<Record<string, unknown>> = [];
+      for (const attachment of attachments) {
+        if (attachment.text) {
+          attachmentParts.push({
+            text: `Documento adjunto "${attachment.name}":\n${attachment.text}`,
+          });
+        } else if (attachment.dataBase64) {
+          attachmentParts.push({
+            inlineData: { mimeType: attachment.mimeType, data: attachment.dataBase64 },
+          });
+        }
+      }
+      const contents =
+        attachmentParts.length > 0
+          ? [{ role: "user", parts: [...attachmentParts, { text: contentsPrompt }] }]
+          : contentsPrompt;
 
       let rawCombined = "";
       let emittedTextLen = 0;
@@ -943,7 +1081,7 @@ async function startServer(): Promise<void> {
       const ai = getAiClient();
       const textStream = await ai.models.generateContentStream({
         model: "gemini-3.1-flash-lite",
-        contents: contentsPrompt,
+        contents,
         config: {
           systemInstruction,
           thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
@@ -981,7 +1119,7 @@ async function startServer(): Promise<void> {
 
       const metaMatch = rawCombined.match(/\[META:\s*(\{[\s\S]*?\})\s*\]/);
       const replyRaw = metaMatch ? rawCombined.slice(0, metaMatch.index) : rawCombined;
-      const reply = sanitizeText(replyRaw, 200);
+      const reply = sanitizeText(replyRaw, hasAttachments ? 600 : 240);
       if (!reply) {
         writeEvent({ type: "error", status: 502, error: "Iris mind returned an empty thought." });
         res.end();

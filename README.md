@@ -1,0 +1,80 @@
+# Iris — Smart AI Assistant
+
+Iris es una agente amena y amigable con voz y visión: escucha por micrófono
+(o texto), razona rápidamente con Gemini y responde con voz neuronal en
+tiempo real. Puedes interrumpirla hablando o escribiendo de nuevo
+(barge-in), y compartirle imágenes, documentos o videos cortos para que te
+dé su apreciación.
+
+## Requisitos
+
+- [Bun](https://bun.sh) (o Node.js 20+ con npm)
+- Una clave de Gemini en `.env` (ver `.env.example`):
+
+```bash
+cp .env.example .env
+# Edita .env y pon tu GEMINI_API_KEY real. Nunca subas .env al repositorio.
+```
+
+Sin `GEMINI_API_KEY` la interfaz carga y los selectores funcionan, pero Iris
+mostrará un error claro al intentar responder.
+
+## Ejecutar
+
+```bash
+bun install
+bun run dev        # servidor + interfaz en http://localhost:3000
+```
+
+Verificación:
+
+```bash
+bun run lint       # tsc --noEmit
+bun run build      # build de producción del frontend (dist/)
+```
+
+## Cómo funciona
+
+- **Frontend** (`src/components/IrisVoiceSection.tsx`): experiencia de voz
+  integrada en la página principal. Entrada de texto, micrófono con Web
+  Speech API (con fallback a texto), estados escucha/pensando/hablando,
+  transcripción en vivo, reproducción en cola del audio en streaming,
+  botón de detener, interrupción (barge-in) al hablar/escribir de nuevo,
+  selector de idioma, motor y voz, y adjuntos con vista previa.
+- **Backend** (`server.ts`, Express):
+  - `GET /api/iris/spaces` — catálogo de motores/vozes.
+  - `POST /api/iris/stream` — NDJSON en streaming: eventos `delta`,
+    `thought`, `pcm` (PCM16LE mono, 16 kHz), `audio` (archivo codificado
+    en base64), `done` y `error`. Acepta `prompt`, `lang` (`es`/`en`),
+    `engine`, `voice`, `history` y `attachments`.
+  - `POST /api/iris/think` y `POST /api/iris/voice` — endpoints previos de
+    conversación y síntesis.
+- **Motores de voz**: Gemini TTS (PCM en streaming por cláusulas),
+  Edge-TTS, Supertonic-66M, Qwen3-TTS y Chatterbox (vía Hugging Face
+  Spaces), con caché y fallback automático.
+
+## Adjuntos y visión
+
+Hasta 3 archivos por mensaje, validados en cliente y servidor:
+
+| Tipo | Formatos | Tamaño máximo |
+| --- | --- | --- |
+| Imagen | PNG, JPEG, WebP, GIF | 4 MB |
+| Video | MP4, WebM, MOV | 10 MB |
+| Documento | PDF | 8 MB |
+| Texto | .txt, .md (se extrae en el cliente) | 512 KB |
+
+Las imágenes, videos cortos y PDFs se envían a Gemini como datos inline
+(multimodal) y el texto extraído se incluye en el contexto, para que Iris
+dé su apreciación con voz.
+
+**Limitación / segunda fase:** los videos grandes no se soportan todavía;
+hará falta subirlos con la Files API de Gemini (subida por partes y espera
+de procesamiento) en vez de base64 inline.
+
+## Notas
+
+- El reconocimiento de voz depende del navegador (Chrome/Edge lo soportan;
+  en otros navegadores se usa el cuadro de texto).
+- La respuesta hablada es breve a propósito para que la conversación se
+  sienta rápida; con adjuntos Iris se extiende un poco más.
