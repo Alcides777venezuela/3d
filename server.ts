@@ -92,6 +92,24 @@ const ALLOWED_ENGINES = new Set<VoiceEngineKey>([
   "gemini-tts",
 ]);
 
+// Iris has ONE primary voice so she always sounds like herself: Dalia
+// (es-MX, warm and close) in Spanish and Ava Multilingual in English, both
+// via Edge-TTS for native Spanish, speed and consistency even if the
+// Gemini key is missing. Other engines are advanced options and invisible
+// fallbacks, mapped to their closest warm female voice per language.
+const IRIS_PRIMARY_ENGINE: VoiceEngineKey = "edge-tts";
+const IRIS_PRIMARY_VOICE: Record<"es" | "en", string> = {
+  es: "es-MX-DaliaNeural - es-MX (Female)",
+  en: "en-US-AvaMultilingualNeural - en-US (Female)",
+};
+const IRIS_FALLBACK_VOICE: Record<VoiceEngineKey, Record<"es" | "en", string>> = {
+  "edge-tts": IRIS_PRIMARY_VOICE,
+  "gemini-tts": { es: "Kore", en: "Kore" },
+  "supertonic-66m": { es: "F1", en: "F1" },
+  "qwen3-tts": { es: "Serena", en: "Serena" },
+  chatterbox: { es: "es", en: "en" },
+};
+
 const DEFAULT_GREETINGS: Record<string, string> = {
   es: "Hola, soy Iris. Ahora tengo voz neuronal desde Hugging Face y autonomía propia.",
   en: "Hi, I'm Iris. My neural voice is now powered by Hugging Face Speech Synthesis.",
@@ -294,7 +312,7 @@ async function synthesizeWithEngine(
   if (engine === "edge-tts") {
     const space = HF_SPEECH_SPACES["edge-tts"];
     const allowed = new Set([...space.voicesEs, ...space.voicesEn]);
-    const defaultVoice = lang === "es" ? space.voicesEs[0] : space.voicesEn[0];
+    const defaultVoice = IRIS_PRIMARY_VOICE[lang];
     const voice = allowed.has(requestedVoice) ? requestedVoice : defaultVoice;
     const { buffer, contentType } = await callGradioSpaceAudio(space, [text, voice, 8, 4], 7500);
     return {
@@ -307,7 +325,7 @@ async function synthesizeWithEngine(
   if (engine === "supertonic-66m") {
     const space = HF_SPEECH_SPACES["supertonic-66m"];
     const allowed = new Set([...space.voicesEs, ...space.voicesEn]);
-    const speaker = allowed.has(requestedVoice) ? requestedVoice : "F1";
+    const speaker = allowed.has(requestedVoice) ? requestedVoice : IRIS_FALLBACK_VOICE["supertonic-66m"][lang];
     const { buffer, contentType } = await callGradioSpaceAudio(
       space,
       [text, 1.14, speaker, 2, 0.08, 140],
@@ -323,7 +341,7 @@ async function synthesizeWithEngine(
   if (engine === "qwen3-tts") {
     const space = HF_SPEECH_SPACES["qwen3-tts"];
     const allowed = new Set([...space.voicesEs, ...space.voicesEn]);
-    const speaker = allowed.has(requestedVoice) ? requestedVoice : "Vivian";
+    const speaker = allowed.has(requestedVoice) ? requestedVoice : IRIS_FALLBACK_VOICE["qwen3-tts"][lang];
     const qwenLang = lang === "es" ? "Spanish" : "English";
     // Qwen3-TTS 0.6B works reliably and fastest (~2.5-3s) when Style Instruction is empty
     const { buffer, contentType } = await callGradioSpaceAudio(
@@ -341,7 +359,7 @@ async function synthesizeWithEngine(
   if (engine === "chatterbox") {
     const space = HF_SPEECH_SPACES.chatterbox;
     const allowed = new Set(space.voicesEs);
-    const langCode = allowed.has(requestedVoice) ? requestedVoice : lang;
+    const langCode = allowed.has(requestedVoice) ? requestedVoice : IRIS_FALLBACK_VOICE.chatterbox[lang];
     const { buffer, contentType } = await callGradioSpaceAudio(
       space,
       [
@@ -367,7 +385,7 @@ async function synthesizeWithEngine(
   }
 
   // Gemini TTS fallback / native option
-  const voiceName = ALLOWED_GEMINI_VOICES.has(requestedVoice) ? requestedVoice : "Kore";
+  const voiceName = ALLOWED_GEMINI_VOICES.has(requestedVoice) ? requestedVoice : IRIS_FALLBACK_VOICE["gemini-tts"].es;
   const ai = getAiClient();
   const response = await ai.models.generateContent({
     model: "gemini-3.8-flash-lite-tts",
@@ -431,7 +449,7 @@ async function streamGeminiTtsPcm(
   styleNote: string,
   onChunk: (base64Pcm: string, engineLabel: string) => void
 ): Promise<number> {
-  const voiceName = ALLOWED_GEMINI_VOICES.has(requestedVoice) ? requestedVoice : "Kore";
+  const voiceName = ALLOWED_GEMINI_VOICES.has(requestedVoice) ? requestedVoice : IRIS_FALLBACK_VOICE["gemini-tts"].es;
   const engineLabel = `gemini-3.8-flash-lite-tts (${voiceName} 16kHz PCM)`;
   const ai = getAiClient();
   const responseStream = await ai.models.generateContentStream({
@@ -508,13 +526,14 @@ function synthesizeWithFallbackCached(
 
   const task = (async () => {
     const fallbackChain: VoiceEngineKey[] = [requestedEngine];
-    if (requestedEngine !== "edge-tts") fallbackChain.push("edge-tts");
+    if (requestedEngine !== IRIS_PRIMARY_ENGINE) fallbackChain.push(IRIS_PRIMARY_ENGINE);
     if (requestedEngine !== "gemini-tts") fallbackChain.push("gemini-tts");
 
     let lastErr: Error | null = null;
     for (const candidateEngine of fallbackChain) {
       try {
-        const voiceForCandidate = candidateEngine === requestedEngine ? requestedVoice : "";
+        const voiceForCandidate =
+          candidateEngine === requestedEngine ? requestedVoice : IRIS_FALLBACK_VOICE[candidateEngine][lang];
         const entry = await synthesizeWithEngine(
           candidateEngine,
           text,
@@ -967,6 +986,11 @@ async function startServer(): Promise<void> {
 
     res.json({
       source: "https://huggingface.co/spaces?category=speech-synthesis",
+      primaryVoice: {
+        engine: IRIS_PRIMARY_ENGINE,
+        voices: IRIS_PRIMARY_VOICE,
+        name: { es: "Dalia (es-MX)", en: "Ava Multilingual (en-US)" },
+      },
       engines: [
         {
           key: "edge-tts",
@@ -1061,10 +1085,10 @@ async function startServer(): Promise<void> {
         typeof body.context?.interactionCount === "number"
           ? Math.max(0, Math.min(999, Math.round(body.context.interactionCount)))
           : 0;
-      const requestedEngineRaw = typeof body.context?.engine === "string" ? body.context.engine : "edge-tts";
+      const requestedEngineRaw = typeof body.context?.engine === "string" ? body.context.engine : IRIS_PRIMARY_ENGINE;
       const requestedEngine: VoiceEngineKey = ALLOWED_ENGINES.has(requestedEngineRaw as VoiceEngineKey)
         ? (requestedEngineRaw as VoiceEngineKey)
-        : "edge-tts";
+        : IRIS_PRIMARY_ENGINE;
       const requestedVoice = typeof body.voice === "string" ? body.voice.trim() : "";
 
       // Soul (IRIS_SOUL.md) + private memory: extract durable facts the
@@ -1180,7 +1204,7 @@ async function startServer(): Promise<void> {
       const requestedEngine: VoiceEngineKey =
         typeof body.engine === "string" && ALLOWED_ENGINES.has(body.engine as VoiceEngineKey)
           ? (body.engine as VoiceEngineKey)
-          : "edge-tts";
+          : IRIS_PRIMARY_ENGINE;
       const requestedVoice = typeof body.voice === "string" ? body.voice.trim() : "";
       const styleNote = sanitizeText(body.style, 140);
       const rawText = sanitizeText(body.text, 280);
@@ -1260,7 +1284,7 @@ async function startServer(): Promise<void> {
       const requestedEngine: VoiceEngineKey =
         typeof body.engine === "string" && ALLOWED_ENGINES.has(body.engine as VoiceEngineKey)
           ? (body.engine as VoiceEngineKey)
-          : "edge-tts";
+          : IRIS_PRIMARY_ENGINE;
       const requestedVoice = typeof body.voice === "string" ? body.voice.trim() : "";
 
       if (mode === "chat" && !userPrompt) {
@@ -1373,7 +1397,7 @@ async function startServer(): Promise<void> {
                 "Gemini PCM clause fallback to edge-tts:",
                 pcmErr instanceof Error ? pcmErr.message : String(pcmErr)
               );
-              const entry = await synthesizeWithFallbackCached("edge-tts", textForClause, lang, "", styleNote);
+              const entry = await synthesizeWithFallbackCached(IRIS_PRIMARY_ENGINE, textForClause, lang, IRIS_PRIMARY_VOICE[lang], styleNote);
               const evt = {
                 type: "audio",
                 engine: entry.engineLabel,
@@ -1501,10 +1525,10 @@ async function startServer(): Promise<void> {
               }
             }
             const entry = await synthesizeWithFallbackCached(
-              requestedEngine === "gemini-tts" ? "edge-tts" : requestedEngine,
+              requestedEngine === "gemini-tts" ? IRIS_PRIMARY_ENGINE : requestedEngine,
               remainder,
               lang,
-              requestedEngine === "gemini-tts" ? "" : requestedVoice,
+              requestedEngine === "gemini-tts" ? IRIS_PRIMARY_VOICE[lang] : requestedVoice,
               styleNote
             );
             c2Events.push({
@@ -1556,10 +1580,10 @@ async function startServer(): Promise<void> {
       }
 
       const entry = await synthesizeWithFallbackCached(
-        requestedEngine === "gemini-tts" ? "edge-tts" : requestedEngine,
+        requestedEngine === "gemini-tts" ? IRIS_PRIMARY_ENGINE : requestedEngine,
         reply,
         lang,
-        requestedEngine === "gemini-tts" ? "" : requestedVoice,
+        requestedEngine === "gemini-tts" ? IRIS_PRIMARY_VOICE[lang] : requestedVoice,
         styleNote
       );
 

@@ -1,4 +1,4 @@
-# Iris — Smart AI Assistant
+# Iris — Tu compañera de voz y visión
 
 Iris es una agente amena y amigable con voz y visión: escucha por micrófono
 (o texto), razona rápidamente con Gemini y responde con voz neuronal en
@@ -40,7 +40,8 @@ bun run build      # build de producción del frontend (dist/)
   Speech API (con fallback a texto), estados escucha/pensando/hablando,
   transcripción en vivo, reproducción en cola del audio en streaming,
   botón de detener, interrupción (barge-in) al hablar/escribir de nuevo,
-  selector de idioma, motor y voz, adjuntos con vista previa, escucha
+  selector de idioma (motor/voz plegados como opción avanzada),
+  adjuntos con vista previa, escucha
   continua opt-in con VAD y cámara en vivo con captura explícita de foto.
 - **Backend** (`server.ts`, Express):
   - `GET /api/iris/spaces` — catálogo de motores/vozes.
@@ -50,9 +51,25 @@ bun run build      # build de producción del frontend (dist/)
     `engine`, `voice`, `history` y `attachments`.
   - `POST /api/iris/think` y `POST /api/iris/voice` — endpoints previos de
     conversación y síntesis.
-- **Motores de voz**: Gemini TTS (PCM en streaming por cláusulas),
-  Edge-TTS, Supertonic-66M, Qwen3-TTS y Chatterbox (vía Hugging Face
-  Spaces), con caché y fallback automático.
+- **Una sola voz principal**: Iris suena siempre como Iris. Su voz es
+  **Dalia (es-MX)** en español y **Ava Multilingual (en-US)** en inglés,
+  vía Edge-TTS: español nativo, cálido y cercano, rápido y consistente
+  incluso si falta la clave de Gemini. La interfaz no obliga a pensar en
+  motores; el selector de motor/voz vive plegado como «Voz avanzada
+  (opcional)». Gemini TTS, Supertonic-66M, Qwen3-TTS y Chatterbox quedan
+  como opciones avanzadas y respaldos automáticos invisibles, mapeados a
+  su voz femenina cálida más cercana por idioma para que un fallback no
+  cambie la identidad de Iris. El catálogo `GET /api/iris/spaces` expone
+  esta voz en `primaryVoice`.
+- **Presentación**: la home es el hogar de Iris —hablar con ella es el
+  primer pantallazo— seguida de una sección breve y honesta de qué puede
+  hacer (escuchar, ver, recordar) y de privacidad. Las secciones
+  genéricas de plantilla ya no forman parte del flujo principal; sus
+  componentes quedan en el repo por si se quieren recuperar. El
+  `index.html` heredado (una página estática completa en inglés que se
+  mostraba antes que React) se redujo a una cáscara mínima en español,
+  así que Iris es de verdad el primer pantallazo; la versión anterior
+  sigue en el historial de git.
 
 ## Adjuntos y visión
 

@@ -111,6 +111,16 @@ type StreamEvent =
   | { type: 'done' }
   | { type: 'error'; status?: number; error?: string };
 
+// Iris has ONE primary voice so she always sounds like herself: Dalia
+// (es-MX, warm and close) in Spanish and Ava Multilingual in English, both
+// via Edge-TTS for native Spanish, speed and consistency. Other engines
+// stay available only as an advanced option / invisible fallback.
+const IRIS_PRIMARY_ENGINE = 'edge-tts';
+const IRIS_PRIMARY_VOICE = {
+  es: 'es-MX-DaliaNeural - es-MX (Female)',
+  en: 'en-US-AvaMultilingualNeural - en-US (Female)',
+} as const;
+
 // Fallback catalog mirroring server.ts, used until /api/iris/spaces answers
 // (and if it cannot be reached, e.g. when only the static build is served).
 const FALLBACK_ENGINES: EngineOption[] = [
@@ -158,10 +168,10 @@ const FALLBACK_ENGINES: EngineOption[] = [
 
 const COPY = {
   es: {
-    eyebrow: 'Iris · Asistente de voz',
-    title: 'Habla con Iris',
+    eyebrow: 'Iris · Tu compañera de voz y visión',
+    title: 'Hola, soy Iris',
     subtitle:
-      'Escríbele, háblale por micrófono o compártele una imagen, un documento o un video. Iris te escucha, razona rápido y te responde con voz, como una buena amiga.',
+      'Tu compañera amena y cercana: te escucho, veo lo que me compartes y recuerdo lo importante de ti. Háblame por micrófono, escríbeme o muéstrame una imagen, un documento o un video.',
     placeholder: 'Escríbele algo a Iris…',
     send: 'Enviar mensaje a Iris',
     stop: 'Detener a Iris',
@@ -173,6 +183,8 @@ const COPY = {
       'No pude acceder al micrófono. Revisa el permiso del navegador o escríbele a Iris.',
     engine: 'Motor de voz',
     voice: 'Voz',
+    advancedVoice: 'Voz avanzada (opcional)',
+    primaryVoiceNote: 'Iris ya tiene su propia voz. Solo abre esto si quieres experimentar con otros motores.',
     language: 'Idioma',
     you: 'Tú',
     iris: 'Iris',
@@ -223,10 +235,10 @@ const COPY = {
     memorySource: { manual: 'manual', explicit: 'le pediste recordarlo', auto: 'aprendido' } as Record<IrisMemory['source'], string>,
   },
   en: {
-    eyebrow: 'Iris · Voice assistant',
-    title: 'Talk to Iris',
+    eyebrow: 'Iris · Your voice and vision companion',
+    title: "Hi, I'm Iris",
     subtitle:
-      'Type, talk through your microphone, or share an image, document or video. Iris listens, reasons fast and answers back with her voice, like a good friend.',
+      'Your warm, close companion: I listen to you, see what you share and remember what matters about you. Talk to me, type, or show me an image, document or video.',
     placeholder: 'Write something to Iris…',
     send: 'Send message to Iris',
     stop: 'Stop Iris',
@@ -237,6 +249,8 @@ const COPY = {
     micDenied: 'I could not access the microphone. Check the browser permission or type to Iris.',
     engine: 'Voice engine',
     voice: 'Voice',
+    advancedVoice: 'Advanced voice (optional)',
+    primaryVoiceNote: 'Iris already has her own voice. Open this only if you want to experiment with other engines.',
     language: 'Language',
     you: 'You',
     iris: 'Iris',
@@ -347,15 +361,14 @@ function getSpeechRecognitionCtor(): (new () => SpeechRecognitionLike) | null {
 export function IrisVoiceSection() {
   const [lang, setLang] = useState<Lang>('es');
   const [engines, setEngines] = useState<EngineOption[]>(FALLBACK_ENGINES);
-  const [engineKey, setEngineKey] = useState('edge-tts');
-  const [voice, setVoice] = useState(FALLBACK_ENGINES[0].voicesEs[0]);
+  const [engineKey, setEngineKey] = useState(IRIS_PRIMARY_ENGINE);
+  const [voice, setVoice] = useState<string>(IRIS_PRIMARY_VOICE.es);
   const [status, setStatus] = useState<VoiceStatus>('idle');
   const [input, setInput] = useState('');
   const [interim, setInterim] = useState('');
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [streamingReply, setStreamingReply] = useState('');
   const [mood, setMood] = useState<string | null>(null);
-  const [lastEngineLabel, setLastEngineLabel] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [micSupported] = useState<boolean>(() => getSpeechRecognitionCtor() !== null);
   const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
@@ -789,13 +802,11 @@ export function IrisVoiceSection() {
               if (event.mood) setMood(event.mood);
               break;
             case 'pcm':
-              if (event.engine) setLastEngineLabel(event.engine);
               if (event.dataBase64) {
                 enqueuePcm(event.dataBase64, event.sampleRate ?? 16000, generation);
               }
               break;
             case 'audio':
-              if (event.engine) setLastEngineLabel(event.engine);
               if (event.dataBase64) void enqueueEncodedAudio(event.dataBase64, generation);
               break;
             case 'memory':
@@ -1346,12 +1357,9 @@ export function IrisVoiceSection() {
               : copy.status[status]}
             {mood && status !== 'error' ? <span className="text-white/45"> · {mood}</span> : null}
           </p>
-          {lastEngineLabel && (
-            <p className="mt-1 max-w-full truncate text-xs text-white/40">{lastEngineLabel}</p>
-          )}
 
-          <div className="mt-8 grid w-full max-w-md grid-cols-1 gap-3 text-left sm:grid-cols-3 lg:max-w-none">
-            <div>
+          <div className="mt-8 w-full max-w-md text-left lg:max-w-none">
+            <div className="max-w-[12rem]">
               <label htmlFor="iris-lang" className="mb-1.5 block text-xs font-medium text-white/55">
                 {copy.language}
               </label>
@@ -1366,42 +1374,52 @@ export function IrisVoiceSection() {
                 <option value="en">English</option>
               </select>
             </div>
-            <div>
-              <label htmlFor="iris-engine" className="mb-1.5 block text-xs font-medium text-white/55">
-                {copy.engine}
-              </label>
-              <select
-                id="iris-engine"
-                className={selectClass}
-                value={engineKey}
-                disabled={busy || status === 'listening'}
-                onChange={(e) => setEngineKey(e.target.value)}
-              >
-                {engines.map((e) => (
-                  <option key={e.key} value={e.key}>
-                    {e.label}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div>
-              <label htmlFor="iris-voice" className="mb-1.5 block text-xs font-medium text-white/55">
-                {copy.voice}
-              </label>
-              <select
-                id="iris-voice"
-                className={selectClass}
-                value={voice}
-                disabled={busy || status === 'listening'}
-                onChange={(e) => setVoice(e.target.value)}
-              >
-                {voiceOptions.map((v) => (
-                  <option key={v} value={v}>
-                    {v.split(' - ')[0]}
-                  </option>
-                ))}
-              </select>
-            </div>
+
+            {/* Iris already has her own voice; engines are an advanced extra. */}
+            <details className="group mt-4 rounded-2xl border border-white/10 bg-white/[0.03] px-4 py-3">
+              <summary className="cursor-pointer text-sm font-medium text-white/70 outline-none transition hover:text-white focus-visible:ring-2 focus-visible:ring-fuchsia-400/70">
+                {copy.advancedVoice}
+              </summary>
+              <p className="mt-2 text-xs leading-relaxed text-white/45">{copy.primaryVoiceNote}</p>
+              <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label htmlFor="iris-engine" className="mb-1.5 block text-xs font-medium text-white/55">
+                    {copy.engine}
+                  </label>
+                  <select
+                    id="iris-engine"
+                    className={selectClass}
+                    value={engineKey}
+                    disabled={busy || status === 'listening'}
+                    onChange={(e) => setEngineKey(e.target.value)}
+                  >
+                    {engines.map((e) => (
+                      <option key={e.key} value={e.key}>
+                        {e.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label htmlFor="iris-voice" className="mb-1.5 block text-xs font-medium text-white/55">
+                    {copy.voice}
+                  </label>
+                  <select
+                    id="iris-voice"
+                    className={selectClass}
+                    value={voice}
+                    disabled={busy || status === 'listening'}
+                    onChange={(e) => setVoice(e.target.value)}
+                  >
+                    {voiceOptions.map((v) => (
+                      <option key={v} value={v}>
+                        {v.split(' - ')[0]}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+            </details>
           </div>
 
           {/* Private local memory */}
